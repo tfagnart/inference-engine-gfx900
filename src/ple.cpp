@@ -68,14 +68,18 @@ void Ple::step(std::span<const float, model_width> ngram, ResidualStreams& resid
     }
 
     // The GGUF stores all four coefficients for one channel contiguously, oldest first.
+    ResidualStreams convolved;
     for (std::size_t channel = 0; channel < width; ++channel) {
         const float* kernel = conv_.data() + channel * taps;
         float acc = 0;
         for (std::size_t k = 0; k < taps - 1; ++k) {
-            acc += kernel[k] * history_[(oldest_ + k * dilation) % history_length][channel];
+            acc = std::fma(kernel[k], history_[(oldest_ + k * dilation) % history_length][channel], acc);
         }
-        acc += kernel[taps - 1] * normalized[channel];
-        residual[channel] += gated[channel] + silu(acc);
+        convolved[channel] = std::fma(kernel[taps - 1], normalized[channel], acc);
+    }
+    cpu_silu(convolved);
+    for (std::size_t channel = 0; channel < width; ++channel) {
+        residual[channel] += gated[channel] + convolved[channel];
     }
     history_[oldest_] = normalized;
     oldest_ = (oldest_ + 1) % history_length;

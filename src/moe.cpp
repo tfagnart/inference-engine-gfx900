@@ -17,8 +17,9 @@ void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down
     std::array<float, expert_width> gated, lifted;
     cpu_matvec(gate, input, gated, id);
     cpu_matvec(up, input, lifted, id);
+    cpu_silu(gated);
     for (std::size_t i = 0; i < expert_width; ++i) {
-        gated[i] = silu(gated[i]) * lifted[i];
+        gated[i] *= lifted[i];
     }
     cpu_matvec(down, gated, output, id);
 }

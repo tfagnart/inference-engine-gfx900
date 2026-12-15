@@ -5,7 +5,6 @@
 #include "model_tensor.hpp"
 
 #include <algorithm>
-#include <numeric>
 
 namespace gfx900 {
 
@@ -39,11 +38,11 @@ void DeltaNet::step(std::span<const float, model_width> input, std::span<float, 
         const float* kernel = conv_.data() + i * taps;
         float value = 0;
         for (std::size_t tap = 0; tap < history_.size(); ++tap) {
-            value += history_[(oldest_ + tap) % history_.size()][i] * kernel[tap];
+            value = std::fma(history_[(oldest_ + tap) % history_.size()][i], kernel[tap], value);
         }
-        value += qkv_gate[i] * kernel[taps - 1];
-        qkv[i] = silu(value);
+        qkv[i] = std::fma(qkv_gate[i], kernel[taps - 1], value);
     }
+    cpu_silu(qkv);
     std::copy_n(qkv_gate.begin(), channels, history_[oldest_].begin());
     oldest_ = (oldest_ + 1) % history_.size();
 
@@ -59,13 +58,13 @@ void DeltaNet::step(std::span<const float, model_width> input, std::span<float, 
     std::array<float, value_width> hidden;
     for (std::size_t head = 0; head < value_heads; ++head) {
         const std::size_t qk_offset = (head % qk_heads) * head_width;
-        const float* query = qkv.data() + qk_offset;
-        const float* key = qkv.data() + qk_width + qk_offset;
+        const auto query = std::span(qkv).subspan(qk_offset, head_width);
+        const auto key = std::span(qkv).subspan(qk_width + qk_offset, head_width);
         const float* value = qkv.data() + 2 * qk_width + head * head_width;
         const auto result = std::span(hidden).subspan(head * head_width, head_width);
         const float beta = sigmoid(beta_alpha[head]);
         const float alpha = beta_alpha[value_heads + head] + bias_[head];
-        const float softplus = std::max(alpha, 0.0f) + std::log1p(std::exp(-std::abs(alpha)));
+        const float softplus = alpha > 20.0f ? alpha : std::log1p(std::exp(alpha));
         const float decay = std::exp(decay_[head] * softplus);
 
         // State is stored by value channel, making each key dot product contiguous.
@@ -74,11 +73,11 @@ void DeltaNet::step(std::span<const float, model_width> input, std::span<float, 
             for (float& element : row) {
                 element *= decay;
             }
-            const float delta = (value[i] - std::inner_product(row.begin(), row.end(), key, 0.0f)) * beta;
+            const float delta = (value[i] - cpu_dot(row, key)) * beta;
             for (std::size_t j = 0; j < head_width; ++j) {
-                row[j] += delta * key[j];
+                row[j] = std::fma(delta, key[j], row[j]);
             }
-            result[i] = std::inner_product(row.begin(), row.end(), query, 0.0f) * head_scale;
+            result[i] = cpu_dot(row, query) * head_scale;
         }
 
         const float scale = rms_scale(result, epsilon_);

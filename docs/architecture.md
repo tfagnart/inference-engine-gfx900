@@ -15,7 +15,7 @@ La lecture des métadonnées et des descripteurs est bornée aux 16 premiers Mio
 
 L’embedding du token convertit une seule rangée de `token_embd.weight` de BF16 vers F32. La recherche n-gram utilise le token courant et les deux positions précédentes d’une séquence contiguë. Au début de la séquence ou après un token de fin, l’historique manquant est remplacé par l’identifiant de fin ; le token de fin lui-même garde son propre historique. Les multiplicateurs, les offsets et les tailles de tables viennent des métadonnées GGUF.
 
-Les huit têtes bigrammes puis les huit têtes trigrammes donnent seize indices. Les plages de hachage finissent à la ligne 160 003 086 (borne exclue), laissant 498 lignes de remplissage dans ce GGUF. Seules les lignes demandées sont déquantifiées ; leur concaténation produit les 2 048 valeurs de l’embedding n-gram. Le Ryzen convertit les échelles FP16 des blocs avec F16C. Le test de référence compare séparément les indices, les valeurs déquantifiées et l’embedding BF16. L’application de cet embedding dans la deuxième couche relève de la propagation du modèle.
+Les huit têtes bigrammes puis les huit têtes trigrammes donnent seize indices. Les plages de hachage finissent à la ligne 160 003 086 (borne exclue), laissant 498 lignes de remplissage dans ce GGUF. Seules les lignes demandées sont déquantifiées ; leur concaténation produit les 2 048 valeurs de l’embedding n-gram. Le Ryzen convertit les échelles FP16 des blocs avec F16C. Le test de référence compare séparément les indices, les valeurs déquantifiées et l’embedding BF16.
 
 Sur les cinq tokens de la [référence CPU](../tools/reference/README.md), les 80 indices et les 20 480 valeurs d’embedding correspondent exactement à la trace de `llama.cpp` sur les poids ISTA.
 
@@ -25,7 +25,7 @@ Le modèle texte enchaîne 30 couches Gated DeltaNet et 10 couches Qwen Sparse A
 
 Le graphe de référence initialise quatre branches résiduelles à partir du même embedding de token. Dans chaque couche, il mélange les branches avant l’attention et avant le MoE, puis réinjecte la sortie dans les branches. Pour comparer une implémentation couche par couche, les sorties nommées `model.input_embed`, `hc_init` et `l_last` donnent des points de contrôle avant et après ces mélanges.
 
-Sur la couche 0, le moteur applique RMSNorm séparément à chaque branche, puis les projections Q8_0 de rang 256 et les portes sigmoïdes. Le tenseur fusionné `down_inject` contient les 256 lignes de projection, puis les quatre coefficients de réinjection. Sur les cinq tokens de référence, l’écart absolu maximal est de `4,77 × 10⁻⁷` sur les entrées mélangées et les branches réinjectées. Le contrôle utilise les sorties DeltaNet et MoE de `llama.cpp`.
+Sur la couche 0, le moteur applique RMSNorm séparément à chaque branche, puis les projections Q8_0 de rang 256 et les portes sigmoïdes. Le tenseur fusionné `down_inject` contient les 256 lignes de projection, puis les quatre coefficients de réinjection. Avec les kernels CPU de ggml, les entrées mélangées et les branches réinjectées correspondent exactement sur les cinq tokens de référence, en utilisant les sorties DeltaNet et MoE de `llama.cpp`.
 
 Le chemin CPU de la couche 0 conserve trois pas de convolution et un état
 DeltaNet par tête de valeur. Le MoE renormalise les poids des huit experts
@@ -36,6 +36,22 @@ sur les poids GGUF mappés. Le graphe du moteur ne dépend pas de `libllama`.
 Le [contrôle de la couche 0 complète](../tools/reference/README.md) retrouve
 les 40 identifiants d’expert dans le même ordre et les 40 960 valeurs de
 sortie avec un écart absolu maximal de `4,77 × 10⁻⁷`.
+
+Dans la deuxième couche (`blk.1`), le PLE est ajouté aux branches
+résiduelles avant le mélange d’attention. Les projections BF16 de
+l’embedding n-gram donnent une clé par branche et une valeur commune.
+La porte de chaque branche utilise le produit scalaire entre sa clé et son
+résidu normalisés. La convolution causale applique quatre coefficients aux
+positions `t-9`, `t-6`, `t-3` et `t`, sur les valeurs modulées par leur porte
+puis normalisées. Le chemin token par token garde les deux derniers identifiants
+pour le hachage n-gram, ainsi que l’historique de convolution et les états
+DeltaNet propres à la séquence.
+
+Sur 15 tokens ISTA, les 120 identifiants d’expert concordent avec la
+référence. L’écart absolu maximal en sortie des deux couches est de
+`7,77 × 10⁻⁴` face au préremplissage en bloc et de `8,95 × 10⁻⁴` face à
+la référence token par token. Entre ses deux modes, `llama.cpp` présente
+lui-même un écart maximal de `8,44 × 10⁻⁴` sur cette sortie.
 
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
 

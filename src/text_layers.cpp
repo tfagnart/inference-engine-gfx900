@@ -1,0 +1,26 @@
+#include "text_layers.hpp"
+
+#include <algorithm>
+
+namespace gfx900 {
+
+TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard)
+    : embedding_(weights), ngram_(weights, ngram_shard), first_(weights, 0), ple_(weights), second_(weights, 1) {}
+
+ResidualStreams TextLayers::step(std::uint32_t token) {
+    std::array<float, model_width> values;
+    embedding_.read(token, values);
+    auto residual = initial_residual(values);
+    ngram_.gather(ngram_.rows(token, std::span(previous_).last(previous_count_)), values);
+
+    first_.step(residual);
+    ple_.step(values, residual);
+    second_.step(residual);
+
+    previous_[0] = previous_[1];
+    previous_[1] = token;
+    previous_count_ = std::min(previous_count_ + 1, previous_.size());
+    return residual;
+}
+
+} // namespace gfx900

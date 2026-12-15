@@ -15,15 +15,13 @@ add_library(gfx900-embeddings STATIC src/ngram.cpp src/token_embedding.cpp)
 target_link_libraries(gfx900-embeddings PUBLIC gfx900-gguf)
 target_compile_options(gfx900-embeddings PRIVATE -mf16c)
 
-add_library(gfx900-layer STATIC src/hyper_connection.cpp)
-target_link_libraries(gfx900-layer PUBLIC gfx900-gguf)
-target_compile_options(gfx900-layer PRIVATE -mf16c)
-
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 if(GFX900_LLAMA_CPP)
-    add_library(gfx900-layer0 STATIC src/layer0.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp)
-    target_include_directories(gfx900-layer0 PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
-    target_link_libraries(gfx900-layer0 PUBLIC gfx900-layer PRIVATE
+    add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
+        src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp)
+    target_include_directories(gfx900-text PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
+    target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
+    target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
 endif()
 
@@ -36,11 +34,14 @@ if(BUILD_TESTING)
     add_executable(gfx900-check-embeddings tests/reference_embeddings.cpp)
     target_link_libraries(gfx900-check-embeddings PRIVATE gfx900-embeddings)
 
-    add_executable(gfx900-check-hyper-connection tests/reference_hyper_connection.cpp)
-    target_link_libraries(gfx900-check-hyper-connection PRIVATE gfx900-layer gfx900-embeddings)
+    if(TARGET gfx900-text)
+        add_executable(gfx900-check-hyper-connection tests/reference_hyper_connection.cpp)
+        target_link_libraries(gfx900-check-hyper-connection PRIVATE gfx900-text)
 
-    if(TARGET gfx900-layer0)
         add_executable(gfx900-check-layer0 tests/reference_layer0.cpp)
-        target_link_libraries(gfx900-check-layer0 PRIVATE gfx900-layer0 gfx900-embeddings)
+        target_link_libraries(gfx900-check-layer0 PRIVATE gfx900-text)
+
+        add_executable(gfx900-check-layer1 tests/reference_layer1.cpp)
+        target_link_libraries(gfx900-check-layer1 PRIVATE gfx900-text)
     endif()
 endif()

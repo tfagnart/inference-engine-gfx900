@@ -1,7 +1,7 @@
 # CPU reference for Qwen4
 
-This standalone development tool uses llama.cpp to produce a comparison fixture
-for one literal text prompt. It is built separately from the inference engine.
+This standalone development tool uses llama.cpp to produce comparison fixtures
+for literal text prompts. It is built separately from the inference engine.
 
 ## Build and run on Debian
 
@@ -52,7 +52,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 ' < tools/reference/reference.cpp
 ```
 
-Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0]]`.
+Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | --layer1-serial]]`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -63,12 +63,13 @@ also prevents the installed Vulkan-enabled ggml from registering that backend.
 UTF-8 TSV on stdout, llama.cpp diagnostics on stderr. A successful result ends
 with a `stop` row. Use the same GGUF files and prompt IDs for numeric
 comparisons; compare logits with a tolerance across CPU/kernel builds.
+The default prompt is `The capital of France is`.
 
 | Row | Fields after row name |
 | --- | --- |
 | `schema` | `qwen4-reference-v1` |
 | `llama_version`, `llama_revision` | One value each |
-| `prompt` | Literal `The capital of France is`, no trailing newline in the input |
+| `prompt` | Literal input prompt, without a trailing newline |
 | `vocab_size`, `steps_requested` | One integer each |
 | `prompt_ids` | One token ID per field, in prompt order |
 | `top_logit` | Token ID, raw logit; eight rows ordered by descending logit, then ascending ID |
@@ -148,6 +149,7 @@ injection logits, DeltaNet/MoE outputs and routed expert IDs. Use the same
 scratch setup:
 
 ```sh
+cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$llama"
 cmake --build "$project/build" --target gfx900-check-hyper-connection
 GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --layer0 \
     > layer0.tsv 2> layer0.log
@@ -155,17 +157,15 @@ GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --layer0 \
 ```
 
 The checker feeds the captured DeltaNet and MoE outputs into the engine's
-hyper-connections. On the five ISTA prompt tokens, the four initial streams
-matched exactly. Maximum absolute error was `4.77e-7` for a mixed input or a
-recombined stream and `1.53e-5` for an injection logit. The checker allows
-for different float accumulation orders in the CPU Q8_0 matmuls.
+hyper-connections. On the five ISTA prompt tokens, the initial streams,
+mixed inputs, injection logits and recombined streams match exactly with
+ggml's CPU kernels.
 
 To also execute the entire first layer in the engine, build its CPU
 matrix-vector path against `libggml-cpu` and `libggml-base` from the pinned
 checkout:
 
 ```sh
-cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$llama"
 cmake --build "$project/build" --target gfx900-check-layer0
 "$project/build/gfx900-check-layer0" "$model" layer0.tsv
 ```
@@ -177,6 +177,37 @@ shard; the first-layer check maps the first GGUF and reads layer-0 weights.
 On the Debian CPU build, the 40 routed expert IDs matched in order. The
 maximum absolute errors were `1.07e-6` for the DeltaNet output, `1.19e-7` for
 the MoE output, and `4.77e-7` for the complete layer's 40,960 output values.
+
+`--layer1` uses `The capital of France is Paris, and the capital of Italy is Rome.`
+to exercise all four PLE convolution taps across 15 prompt tokens. To verify
+the PLE injection and the first two layers, use the same scratch setup and CPU
+ggml build:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-layer1
+GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --layer1 \
+    > layer1.tsv 2> layer1.log
+"$project/build/gfx900-check-layer1" "$model" \
+    "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" layer1.tsv
+```
+
+The checker compares the isolated PLE, DeltaNet and MoE outputs as well
+as the complete two-layer output. The engine executes one token at a time
+with persistent sequence state; the reference captures the whole prompt
+in one batch. `--layer1-serial` captures the same prompt one token at a time
+with unchanged tensor labels, and its TSV can be passed to the same checker.
+
+The two `llama.cpp` traces differ by up to `8.44e-4` (`7.32e-5` RMS) at
+the second-layer output: float rounding can shift an activation across a
+quantization boundary, changing later values. The integrated check allows
+`1e-3` max absolute error and `1e-4` RMS on this fixture. Isolated operations
+retain the tighter `5e-6` absolute plus `2e-6` relative tolerance and the
+expert IDs must match exactly.
+
+On the Debian CPU build the checker matched all 120 expert IDs. Across
+122,880 output values, the maximum absolute error was `7.77e-4` against the
+batched trace (`6.76e-5` RMS) and `8.95e-4` against the serial trace
+(`3.80e-5` RMS). Release and ASan/UBSan builds gave the same results.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

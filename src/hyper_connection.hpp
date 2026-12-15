@@ -32,8 +32,8 @@ public:
 
 private:
     ResidualStreams norm_;
-    std::span<const std::byte> down_inject_;
-    std::span<const std::byte> up_;
+    const GgufTensor& down_inject_;
+    const GgufTensor& up_;
     float epsilon_;
 };
 

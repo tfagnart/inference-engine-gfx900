@@ -1,4 +1,5 @@
-#include "layer0.hpp"
+#include "linear_layer.hpp"
+#include "reference_tensor.hpp"
 #include "reference_tsv.hpp"
 #include "token_embedding.hpp"
 
@@ -8,44 +9,21 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
-#include <limits>
 #include <span>
-#include <type_traits>
 
 namespace {
 
 using gfx900::model_width;
+using reference_tsv::Trace;
 using reference_tsv::append_value;
+using reference_tsv::compare;
 using reference_tsv::field;
 using reference_tsv::number;
 
 constexpr std::size_t prompt_size = 5;
 constexpr std::size_t expert_count = 256;
-constexpr double abs_tolerance = 5e-6;
-constexpr double rel_tolerance = 2e-6;
-
-template<typename Number>
-struct Trace {
-    std::string_view name;
-    std::size_t width;
-    std::vector<Number> values;
-    double max_error = 0.0;
-    bool matched = true;
-
-    void check_size() const {
-        if (values.size() != prompt_size * width) {
-            throw std::runtime_error(std::string(name) + ": expected "
-                                     + std::to_string(prompt_size * width) + " values, got "
-                                     + std::to_string(values.size()));
-        }
-    }
-
-    void report() const {
-        std::cout << name << ": max abs error " << max_error << '\n';
-    }
-};
+constexpr reference_tsv::Tolerance tolerance{5e-6, 2e-6};
 
 struct Reference {
     std::vector<std::uint32_t> tokens;
@@ -88,12 +66,9 @@ Reference load_reference(const char* path) {
         throw std::runtime_error("expected a layer 0 reference with five prompt IDs");
     }
     for (const auto* trace : tensors) {
-        trace->check_size();
-        if (!std::ranges::all_of(trace->values, [](float value) { return std::isfinite(value); })) {
-            throw std::runtime_error(std::string(trace->name) + ": non-finite reference value");
-        }
+        trace->check_size(prompt_size);
     }
-    reference.experts.check_size();
+    reference.experts.check_size(prompt_size);
     if (!std::ranges::all_of(reference.experts.values, [](std::size_t id) { return id < expert_count; })) {
         throw std::runtime_error("ffn_experts: expert ID out of range");
     }
@@ -102,25 +77,6 @@ Reference load_reference(const char* path) {
 
 std::span<const float, model_width> token_input(const Trace<float>& trace, std::size_t token) {
     return std::span(trace.values).subspan(token * model_width).first<model_width>();
-}
-
-template<typename Number, std::size_t Width>
-void compare(const std::array<Number, Width>& actual, Trace<Number>& trace, std::size_t token) {
-    for (std::size_t i = 0; i < Width; ++i) {
-        const auto expected = trace.values[token * Width + i];
-        const double error = std::abs(static_cast<double>(actual[i]) - static_cast<double>(expected));
-        const double limit = std::is_floating_point_v<Number>
-            ? abs_tolerance + rel_tolerance * std::abs(static_cast<double>(expected)) : 0.0;
-        const bool finite = std::isfinite(error);
-        trace.max_error = std::max(trace.max_error, finite ? error : std::numeric_limits<double>::infinity());
-        if (trace.matched && (!finite || error > limit)) {
-            std::cerr << std::setprecision(std::numeric_limits<float>::max_digits10)
-                      << trace.name << " token " << token << ", index " << i << ": expected "
-                      << expected << ", got " << actual[i] << ", abs error " << error
-                      << ", limit " << limit << '\n';
-            trace.matched = false;
-        }
-    }
 }
 
 } // namespace
@@ -138,17 +94,19 @@ int main(int argc, char** argv) {
         std::array<float, model_width> output;
         for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
             delta.step(token_input(reference.attn_input, i), output);
-            compare(output, reference.attn_output, i);
+            compare(output, reference.attn_output, i, tolerance);
             const auto ids = moe.step(token_input(reference.ffn_input, i), output);
             compare(ids, reference.experts, i);
-            compare(output, reference.ffn_output, i);
+            compare(output, reference.ffn_output, i, tolerance);
         }
 
         const gfx900::TokenEmbedding embedding(weights);
-        gfx900::Layer0 layer(weights);
+        gfx900::LinearLayer layer(weights, 0);
         for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
             embedding.read(reference.tokens[i], output);
-            compare(layer.step(output), reference.last, i);
+            auto residual = gfx900::initial_residual(output);
+            layer.step(residual);
+            compare(residual, reference.last, i, tolerance);
         }
 
         reference.attn_output.report();

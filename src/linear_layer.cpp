@@ -1,0 +1,24 @@
+#include "linear_layer.hpp"
+
+#include "model_tensor.hpp"
+
+namespace gfx900 {
+
+LinearLayer::LinearLayer(const GgufFile& weights, std::size_t layer)
+    : attn_(weights, linear_block(layer) + "hc_attn"),
+      ffn_(weights, linear_block(layer) + "hc_ffn"),
+      delta_(weights, layer), moe_(weights, layer) {}
+
+void LinearLayer::step(ResidualStreams& residual) {
+    std::array<float, model_width> output;
+
+    const auto attn = attn_.mix(residual);
+    delta_.step(attn.input, output);
+    HyperConnection::combine(residual, output, attn.inject_logits);
+
+    const auto ffn = ffn_.mix(residual);
+    moe_.step(ffn.input, output);
+    HyperConnection::combine(residual, output, ffn.inject_logits);
+}
+
+} // namespace gfx900
