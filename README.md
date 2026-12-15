@@ -25,4 +25,7 @@ ctest --test-dir build --output-on-failure
 
 Le lecteur fait un `mmap` en lecture seule. La commande vérifie les en-têtes et les plages de tenseurs sans parcourir les données des poids ni allouer de VRAM. À ce stade elle ne génère pas de tokens.
 
-Voir [l’architecture et les sources](docs/architecture.md) et [la référence CPU](tools/reference/README.md) pour reproduire les premiers logits avec `llama.cpp`.
+Voir [les jalons et la méthode de validation](docs/development.md),
+[l’architecture et les sources](docs/architecture.md) et
+[la référence CPU](tools/reference/README.md) pour reproduire les premiers
+logits avec `llama.cpp`.
