@@ -35,10 +35,12 @@ public:
     std::optional<std::string_view> metadata_string(std::string_view key) const;
     std::optional<std::uint64_t> metadata_unsigned(std::string_view key) const;
     std::optional<std::int32_t> metadata_int32(std::string_view key) const;
+    std::optional<std::span<const std::uint64_t>> metadata_uint64_array(std::string_view key) const;
 
 private:
     struct Mapping;
-    using Metadata = std::variant<std::monostate, std::string_view, std::uint64_t, std::int32_t>;
+    using Metadata =
+        std::variant<std::monostate, std::string_view, std::uint64_t, std::int32_t, std::vector<std::uint64_t>>;
 
     std::unique_ptr<Mapping> mapping_;
     std::map<std::string_view, Metadata> metadata_;

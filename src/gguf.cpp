@@ -83,10 +83,13 @@ void check_booleans(std::span<const std::byte> bytes) {
     }
 }
 
-void skip_array(Cursor& cursor) {
+// Skips and validates arrays; flat UINT64 arrays are decoded, others stay skipped.
+std::optional<std::vector<std::uint64_t>> read_array(Cursor& cursor) {
     // At every nesting level, a pending array starts with the same type/count header.
     constexpr std::size_t array_header_size = 12;
     std::uint64_t pending_arrays = 1;
+    bool nested = false;
+    std::optional<std::vector<std::uint64_t>> uint64_values;
     while (pending_arrays != 0) {
         --pending_arrays;
         const auto type = static_cast<ValueType>(cursor.number(4));
@@ -98,10 +101,18 @@ void skip_array(Cursor& cursor) {
             throw std::runtime_error("invalid GGUF metadata array length");
         }
         if (type == ValueType::array) {
+            nested = true;
             pending_arrays += count;
         } else if (type == ValueType::string) {
             for (std::uint64_t i = 0; i < count; ++i) {
                 cursor.string();
+            }
+        } else if (type == ValueType::uint64 && !nested) {
+            // Flat UINT64 array: little endian decode through Cursor, no unaligned pointer cast.
+            uint64_values.emplace();
+            uint64_values->reserve(count);
+            for (std::uint64_t i = 0; i < count; ++i) {
+                uint64_values->push_back(cursor.number(width));
             }
         } else {
             const auto bytes = cursor.take(count * width);
@@ -110,6 +121,7 @@ void skip_array(Cursor& cursor) {
             }
         }
     }
+    return uint64_values;
 }
 
 bool valid_key(std::string_view key) {
@@ -252,9 +264,13 @@ GgufFile::GgufFile(const std::filesystem::path& path) : mapping_(std::make_uniqu
         case ValueType::string:
             it->second = cursor.string();
             break;
-        case ValueType::array:
-            skip_array(cursor);
+        case ValueType::array: {
+            auto values = read_array(cursor);
+            if (values) {
+                it->second = std::move(*values);
+            }
             break;
+        }
         case ValueType::boolean:
             check_booleans(cursor.take(width));
             break;
@@ -361,6 +377,16 @@ std::optional<std::int32_t> GgufFile::metadata_int32(std::string_view key) const
     if (it != metadata_.end()) {
         if (const auto value = std::get_if<std::int32_t>(&it->second)) {
             return *value;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::span<const std::uint64_t>> GgufFile::metadata_uint64_array(std::string_view key) const {
+    const auto it = metadata_.find(key);
+    if (it != metadata_.end()) {
+        if (const auto values = std::get_if<std::vector<std::uint64_t>>(&it->second)) {
+            return std::span<const std::uint64_t>{*values};
         }
     }
     return std::nullopt;
