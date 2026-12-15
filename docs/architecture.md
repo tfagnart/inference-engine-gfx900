@@ -11,6 +11,14 @@
 Une ligne de la table n-gram contient quatre blocs `Q8_0` de 34 octets, soit 136 octets. L’inspecteur ne lit ni ne déquantifie les lignes : il vérifie les plages de données avant de les exposer sous forme de vues sur le fichier mappé.
 La lecture des métadonnées et des descripteurs est bornée aux 16 premiers Mio de chaque fichier, assez pour les trois en-têtes vérifiés.
 
+## Embeddings texte
+
+L’embedding du token convertit une seule rangée de `token_embd.weight` de BF16 vers F32. La recherche n-gram utilise le token courant et les deux positions précédentes d’une séquence contiguë. Au début de la séquence ou après un token de fin, l’historique manquant est remplacé par l’identifiant de fin ; le token de fin lui-même garde son propre historique. Les multiplicateurs, les offsets et les tailles de tables viennent des métadonnées GGUF.
+
+Les huit têtes bigrammes puis les huit têtes trigrammes donnent seize indices. Les plages de hachage finissent à la ligne 160 003 086 (borne exclue), laissant 498 lignes de remplissage dans ce GGUF. Seules les lignes demandées sont déquantifiées ; leur concaténation produit les 2 048 valeurs de l’embedding n-gram. Le Ryzen convertit les échelles FP16 des blocs avec F16C. Le test de référence compare séparément les indices, les valeurs déquantifiées et l’embedding BF16. L’application de cet embedding dans la deuxième couche relève de la propagation du modèle.
+
+Sur les cinq tokens de la [référence CPU](../tools/reference/README.md), les 80 indices et les 20 480 valeurs d’embedding correspondent exactement à la trace de `llama.cpp` sur les poids ISTA.
+
 ## Chemin de calcul à reproduire
 
 Le modèle texte enchaîne 30 couches Gated DeltaNet et 10 couches Qwen Sparse Attention, par groupes de trois couches linéaires suivies d’une couche sparse. Chaque couche dispose de 256 experts routés ; huit sont actifs par token, en plus de l’expert partagé. La table n-gram alimente la deuxième couche. Le shard principal contient un 41ᵉ bloc dédié à MTP ; la première référence utilise le décodage sans spéculation.
