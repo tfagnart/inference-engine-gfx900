@@ -22,6 +22,7 @@
 #endif
 
 static constexpr char prompt[] = "The capital of France is";
+static constexpr char layer1_prompt[] = "The capital of France is Paris, and the capital of Italy is Rome.";
 static constexpr int context_size = 256;
 static constexpr int threads = 6;
 static constexpr int embedding_width = 2048;
@@ -45,7 +46,7 @@ struct layer_tensor {
 struct layer_capture {
     std::exception_ptr error;
     int n_tokens = 0;
-    std::array<layer_tensor, 10> tensors{{
+    std::vector<layer_tensor> tensors{
         {"hc_init", "hc_init", 8192, {}},
         {"hc_mixed-0", "hc_attn_input", 2048, {}},
         {"hc_inject-0", "hc_attn_inject", 4, {}},
@@ -56,7 +57,7 @@ struct layer_capture {
         {"ffn_moe_topk-0", "ffn_experts", 8, {}},
         {"ffn_out-0", "ffn_out", 2048, {}},
         {"l_last-0", "l_last", 8192, {}},
-    }};
+    };
 };
 
 template<typename T>
@@ -96,9 +97,9 @@ static bool embedding_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexc
 
 template<typename T>
 static void capture_rows(const ggml_tensor * t, ggml_type type, int width, int n_rows, std::vector<float> & values) {
-    if (t->type != type || t->ne[0] != width || t->ne[1] != n_rows ||
+    if (width <= 0 || width > 8 || t->type != type || t->ne[0] != width || t->ne[1] != n_rows ||
         ggml_nelements(t) != width * n_rows || t->nb[0] != sizeof(T)) {
-        throw std::runtime_error("unexpected layer 0 tensor view layout");
+        throw std::runtime_error("unexpected layer trace tensor view layout");
     }
     values.resize(width * n_rows);
     std::array<T, 8> row;
@@ -111,18 +112,32 @@ static void capture_rows(const ggml_tensor * t, ggml_type type, int width, int n
 static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept {
     auto & cap = *static_cast<layer_capture *>(user_data);
     // Attention and FFN re-use the graph names; they run in that order.
+    // The PLE residual ADD is unnamed, so match it by structure instead.
     const auto item = std::find_if(cap.tensors.begin(), cap.tensors.end(), [t](const auto & item) {
-        return item.values.empty() && item.name == t->name;
+        if (!item.values.empty()) {
+            return false;
+        }
+        if (!item.name.empty() && item.name == t->name) {
+            return true;
+        }
+        return item.name.empty() && t->op == GGML_OP_ADD
+            && t->src[0] && std::string_view(t->src[0]->name) == "l_last-0"
+            && t->src[1] && t->src[1]->op == GGML_OP_ADD
+            && t->src[1]->src[0] && std::string_view(t->src[1]->src[0]->name) == "ple_gated_value-1"
+            && t->src[1]->src[1] && std::string_view(t->src[1]->src[1]->name) == "ple_conv_out-1";
     });
     if (ask) {
         return !cap.error && item != cap.tensors.end();
+    }
+    if (item == cap.tensors.end()) {
+        return true;
     }
 
     try {
         const auto count = item->width * cap.n_tokens;
         if (item->width == 4) {
             capture_rows<float>(t, GGML_TYPE_F32, item->width, cap.n_tokens, item->values);
-        } else if (item->label == "ffn_experts") {
+        } else if (item->label == "ffn_experts" || item->label == "layer1_experts") {
             capture_rows<std::int32_t>(t, GGML_TYPE_I32, item->width, cap.n_tokens, item->values);
         } else {
             capture_tensor(t, GGML_TYPE_F32, count, item->values);
@@ -131,6 +146,20 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
         cap.error = std::current_exception();
     }
     return true;
+}
+
+static void write_layer(const layer_capture & layer, std::size_t token_offset) {
+    if (layer.error) {
+        std::rethrow_exception(layer.error);
+    }
+    for (const auto & tensor : layer.tensors) {
+        if (tensor.values.empty()) {
+            throw std::runtime_error("missing layer tensor: " + std::string(tensor.label));
+        }
+        for (std::size_t i = 0; i < tensor.values.size(); ++i) {
+            std::cout << tensor.label << '\t' << token_offset * tensor.width + i << '\t' << tensor.values[i] << '\n';
+        }
+    }
 }
 
 static const float * decode(llama_context * ctx, llama_batch_ext * batch,
@@ -175,12 +204,15 @@ static void run(const char * model_path, int steps, std::string_view mode) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    const int n_prompt = -llama_tokenize(vocab, prompt, sizeof(prompt) - 1, nullptr, 0, true, false);
+    const bool serial = mode == "--layer1-serial";
+    const bool trace_layer1 = mode == "--layer1" || serial;
+    const std::string_view active_prompt = trace_layer1 ? layer1_prompt : prompt;
+    const int n_prompt = -llama_tokenize(vocab, active_prompt.data(), active_prompt.size(), nullptr, 0, true, false);
     if (n_vocab <= 0 || n_prompt <= 0 || n_prompt + steps > context_size) {
         throw std::runtime_error("invalid vocabulary or prompt size");
     }
     std::vector<llama_token> prompt_ids(n_prompt);
-    if (llama_tokenize(vocab, prompt, sizeof(prompt) - 1, prompt_ids.data(), n_prompt, true, false) != n_prompt) {
+    if (llama_tokenize(vocab, active_prompt.data(), active_prompt.size(), prompt_ids.data(), n_prompt, true, false) != n_prompt) {
         throw std::runtime_error("cannot tokenize prompt");
     }
 
@@ -188,6 +220,9 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     cp.n_ctx = context_size;
     cp.n_seq_max = 1;
     cp.n_batch = cp.n_ubatch = n_prompt;
+    if (serial) {
+        cp.n_ubatch = 1;
+    }
     cp.n_threads = cp.n_threads_batch = threads;
     cp.offload_kqv = cp.op_offload = false;
     embedding_capture capture;
@@ -196,10 +231,22 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         capture.n_tokens = n_prompt;
         cp.cb_eval = embedding_cb_eval;
         cp.cb_eval_user_data = &capture;
-    } else if (mode == "--layer0") {
-        layer.n_tokens = n_prompt;
+    } else if (mode == "--layer0" || trace_layer1) {
+        layer.n_tokens = serial ? 1 : n_prompt;
         cp.cb_eval = layer_cb_eval;
         cp.cb_eval_user_data = &layer;
+    }
+    if (trace_layer1) {
+        layer.tensors = {
+            {"l_last-0", "layer0_out", 8192, {}},
+            {"", "ple_residual", 8192, {}},
+            {"hc_mixed-1", "layer1_attn_input", 2048, {}},
+            {"linear_attn_out-1", "layer1_attn_out", 2048, {}},
+            {"hc_mixed-1", "layer1_ffn_input", 2048, {}},
+            {"ffn_out-1", "layer1_ffn_out", 2048, {}},
+            {"ffn_moe_topk-1", "layer1_experts", 8, {}},
+            {"l_last-1", "layer1_out", 8192, {}},
+        };
     }
     const std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), cp), llama_free);
@@ -216,7 +263,7 @@ static void run(const char * model_path, int steps, std::string_view mode) {
               << "schema\tqwen4-reference-v1\n"
               << "llama_version\t" << llama_version() << '\n'
               << "llama_revision\t" << LLAMA_REFERENCE_REVISION << '\n'
-              << "prompt\t" << prompt << '\n'
+              << "prompt\t" << active_prompt << '\n'
               << "vocab_size\t" << n_vocab << '\n'
               << "steps_requested\t" << steps << '\n'
               << "prompt_ids";
@@ -225,7 +272,20 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     }
     std::cout << '\n';
 
-    const float * logits = decode(ctx.get(), batch.get(), prompt_ids.data(), n_prompt, 0);
+    const float * logits = nullptr;
+    if (serial) {
+        for (int i = 0; i < n_prompt; ++i) {
+            logits = decode(ctx.get(), batch.get(), &prompt_ids[i], 1, i);
+            write_layer(layer, i);
+            if (i + 1 < n_prompt) {
+                for (auto & tensor : layer.tensors) {
+                    tensor.values.clear();
+                }
+            }
+        }
+    } else {
+        logits = decode(ctx.get(), batch.get(), prompt_ids.data(), n_prompt, 0);
+    }
     if (mode == "--embeddings") {
         if (capture.error) {
             std::rethrow_exception(capture.error);
@@ -242,18 +302,8 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         for (size_t i = 0; i < capture.ple.size(); ++i) {
             std::cout << "ngram_embedding\t" << i << '\t' << capture.ple[i] << '\n';
         }
-    } else if (mode == "--layer0") {
-        if (layer.error) {
-            std::rethrow_exception(layer.error);
-        }
-        for (const auto & tensor : layer.tensors) {
-            if (tensor.values.empty()) {
-                throw std::runtime_error("missing layer 0 tensor: " + std::string(tensor.label));
-            }
-            for (size_t i = 0; i < tensor.values.size(); ++i) {
-                std::cout << tensor.label << '\t' << i << '\t' << tensor.values[i] << '\n';
-            }
-        }
+    } else if (mode == "--layer0" || (trace_layer1 && !serial)) {
+        write_layer(layer, 0);
     }
     for (int step = 1; step <= steps; ++step) {
         llama_token best = 0;
@@ -304,7 +354,7 @@ int main(int argc, char ** argv) {
     int steps = 1;
     const std::string_view mode = argc == 4 ? argv[3] : "";
     bool valid = argc >= 2 && (argc <= 3 || mode == "--all-logits" || mode == "--embeddings"
-                              || mode == "--layer0");
+                              || mode == "--layer0" || mode == "--layer1" || mode == "--layer1-serial");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -312,7 +362,8 @@ int main(int argc, char ** argv) {
         valid = valid && parsed.ec == std::errc{} && parsed.ptr == end && steps >= 1 && steps <= 32;
     }
     if (!valid) {
-        std::cerr << "usage: " << argv[0] << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0]]\n";
+        std::cerr << "usage: " << argv[0]
+                  << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | --layer1-serial]]\n";
         return 2;
     }
 
