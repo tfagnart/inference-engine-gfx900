@@ -4,6 +4,8 @@
 #include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -21,6 +23,51 @@
 static constexpr char prompt[] = "The capital of France is";
 static constexpr int context_size = 256;
 static constexpr int threads = 6;
+static constexpr int embedding_width = 2048;
+static constexpr int ple_heads = 16;
+
+struct embedding_capture {
+    std::exception_ptr error;
+    int n_tokens = 0;
+    std::vector<float> token;
+    std::vector<std::int32_t> rows;
+    std::vector<float> ple;
+};
+
+template<typename T>
+static void capture_tensor(const ggml_tensor * t, ggml_type type, std::size_t count, std::vector<T> & values) {
+    if (t->type != type || !ggml_is_contiguous(t) || ggml_nbytes(t) != count * sizeof(T)) {
+        throw std::runtime_error("unexpected embedding capture tensor type, layout or size");
+    }
+    values.resize(count);
+    ggml_backend_tensor_get(t, values.data(), 0, count * sizeof(T));
+}
+
+static bool embedding_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept {
+    auto & cap = *static_cast<embedding_capture *>(user_data);
+    // The pinned graph leaves the raw PLE gather unnamed.
+    const bool token = cap.token.empty() && std::string_view(t->name) == "model.input_embed";
+    const bool ple = cap.ple.empty() && t->op == GGML_OP_GET_ROWS
+                     && t->src[0] && t->src[0]->type == GGML_TYPE_Q8_0
+                     && t->ne[0] == embedding_width / ple_heads
+                     && t->src[1] && ggml_nelements(t->src[1]) == ple_heads * cap.n_tokens;
+    if (ask) {
+        return !cap.error && (token || ple);
+    }
+
+    try {
+        const auto count = embedding_width * cap.n_tokens;
+        if (token) {
+            capture_tensor(t, GGML_TYPE_F32, count, cap.token);
+        } else if (ple) {
+            capture_tensor(t->src[1], GGML_TYPE_I32, ple_heads * cap.n_tokens, cap.rows);
+            capture_tensor(t, GGML_TYPE_F32, count, cap.ple);
+        }
+    } catch (...) {
+        cap.error = std::current_exception();
+    }
+    return true;
+}
 
 static const float * decode(llama_context * ctx, llama_batch_ext * batch,
                             const llama_token * tokens, int count, llama_pos start) {
@@ -48,7 +95,7 @@ static const float * decode(llama_context * ctx, llama_batch_ext * batch,
     return logits;
 }
 
-static void run(const char * model_path, int steps, bool all_logits) {
+static void run(const char * model_path, int steps, bool all_logits, bool embeddings) {
     ggml_backend_dev_t offload_devices[] = {nullptr};
     auto mp = llama_model_default_params();
     mp.devices = offload_devices;
@@ -79,6 +126,12 @@ static void run(const char * model_path, int steps, bool all_logits) {
     cp.n_batch = cp.n_ubatch = n_prompt;
     cp.n_threads = cp.n_threads_batch = threads;
     cp.offload_kqv = cp.op_offload = false;
+    embedding_capture capture;
+    if (embeddings) {
+        capture.n_tokens = n_prompt;
+        cp.cb_eval = embedding_cb_eval;
+        cp.cb_eval_user_data = &capture;
+    }
     const std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), cp), llama_free);
     if (!ctx) {
@@ -104,6 +157,23 @@ static void run(const char * model_path, int steps, bool all_logits) {
     std::cout << '\n';
 
     const float * logits = decode(ctx.get(), batch.get(), prompt_ids.data(), n_prompt, 0);
+    if (embeddings) {
+        if (capture.error) {
+            std::rethrow_exception(capture.error);
+        }
+        if (capture.token.empty() || capture.ple.empty()) {
+            throw std::runtime_error("embedding capture incomplete after the first decode");
+        }
+        for (size_t i = 0; i < capture.token.size(); ++i) {
+            std::cout << "token_embedding\t" << i << '\t' << capture.token[i] << '\n';
+        }
+        for (size_t i = 0; i < capture.rows.size(); ++i) {
+            std::cout << "ngram_row\t" << i << '\t' << capture.rows[i] << '\n';
+        }
+        for (size_t i = 0; i < capture.ple.size(); ++i) {
+            std::cout << "ngram_embedding\t" << i << '\t' << capture.ple[i] << '\n';
+        }
+    }
     for (int step = 1; step <= steps; ++step) {
         llama_token best = 0;
         for (llama_token id = 0; id < n_vocab; ++id) {
@@ -152,7 +222,8 @@ static void run(const char * model_path, int steps, bool all_logits) {
 int main(int argc, char ** argv) {
     int steps = 1;
     const bool all_logits = argc == 4 && std::string_view(argv[3]) == "--all-logits";
-    bool valid = argc >= 2 && (argc <= 3 || all_logits);
+    const bool embeddings = argc == 4 && std::string_view(argv[3]) == "--embeddings";
+    bool valid = argc >= 2 && (argc <= 3 || all_logits || embeddings);
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -160,14 +231,14 @@ int main(int argc, char ** argv) {
         valid = valid && parsed.ec == std::errc{} && parsed.ptr == end && steps >= 1 && steps <= 32;
     }
     if (!valid) {
-        std::cerr << "usage: " << argv[0] << " FIRST_SHARD.gguf [STEPS [--all-logits]]\n";
+        std::cerr << "usage: " << argv[0] << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings]]\n";
         return 2;
     }
 
     llama_backend_init();
     int status = 0;
     try {
-        run(argv[1], steps, all_logits);
+        run(argv[1], steps, all_logits, embeddings);
     } catch (const std::exception & error) {
         std::cerr << "reference: " << error.what() << '\n';
         status = 1;

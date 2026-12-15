@@ -13,9 +13,10 @@ guards against an older binary in `build/bin`; the tool prints the library's
 
 From the project directory on the development machine, stream the source to a
 scratch directory on Debian. Both model shards must already be in the model
-directory with their standard filenames. The command prints the compact
-fixture and leaves the full TSV and diagnostic log in the reported scratch
-directory.
+directory with their standard filenames. The link line includes
+`libggml-base.so` for the ggml tensor reads. On the 32 GiB host, run the CPU
+reference with Strata stopped. The command prints the compact fixture and
+leaves the full TSV and diagnostic log in the reported scratch directory.
 
 ```sh
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
@@ -39,7 +40,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
     c++ -std=c++17 -O2 -Wall -Wextra -Werror \
         -I"$llama/include" -I"$llama/ggml/include" \
         -DLLAMA_REFERENCE_REVISION=\""$revision"\" \
-        reference.cpp "$llama/build/bin/libllama.so" \
+        reference.cpp "$llama/build/bin/libllama.so" "$llama/build/bin/libggml-base.so" \
         -Wl,-rpath,"$llama/build/bin" -o qwen4-reference
     LC_ALL=C
     export LC_ALL
@@ -51,11 +52,11 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 ' < tools/reference/reference.cpp
 ```
 
-Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits]]`. The default is
-one greedy step; `STEPS` accepts 1–32. The tool uses one sequence, six CPU
-threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up request
-and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1` also
-prevents the installed Vulkan-enabled ggml from registering that backend.
+Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings]]`.
+The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
+six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
+request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
+also prevents the installed Vulkan-enabled ggml from registering that backend.
 
 ## Output
 
@@ -74,6 +75,21 @@ comparisons; compare logits with a tolerance across CPU/kernel builds.
 | `logit` | Token ID, raw logit; with `--all-logits`, one row per vocabulary ID in ascending order |
 | `greedy` | One-based generation step, selected token ID, raw logit |
 | `stop` | `eog` if the last selected token is end-of-generation (the token is included), otherwise `limit` |
+
+With `--embeddings`, the scheduler callback captures two tensors from
+the first decode of the [pinned Qwen4 graph][graph]. Their values and row IDs
+appear after `prompt_ids`:
+
+| Row | Fields after row name |
+| --- | --- |
+| `token_embedding` | Flat index, `model.input_embed` value (float32) |
+| `ngram_row` | Flat index, PLE `GET_ROWS` row ID from the index tensor (`src[1]`, int32) |
+| `ngram_embedding` | Flat index, PLE `GET_ROWS` result value (float32) |
+
+Indices ascend from 0 within each family, with values grouped by token. PLE
+rows are in head order, and each row's 128 float values are contiguous. The
+unnamed PLE gather is identified by its Q8_0 source, 128 columns and 16 row
+indices per prompt token.
 
 Tokenization uses the GGUF vocabulary and its model-defined special-token
 insertion, with special-token parsing off. There is no chat template. The
@@ -112,6 +128,21 @@ completed all 32 requested greedy steps. The five prompt IDs and all 248,320
 final-prompt logits matched upstream `llama-debug` byte for byte after
 converting the TSV values back to float32.
 
+For the embedding comparison, run from the reference scratch directory with
+`project` and `model` set as above:
+
+```sh
+cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$project/build" --target gfx900-check-embeddings
+GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --embeddings \
+    > embeddings.tsv 2> embeddings.log
+"$project/build/gfx900-check-embeddings" "$model" \
+    "${model%-00001-of-00002.gguf}-00002-of-00002.gguf" embeddings.tsv
+```
+
+On the ISTA shards, all 80 PLE row IDs and all 20,480 float values matched
+exactly for the five prompt tokens (10,240 values per embedding family).
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
@@ -122,3 +153,4 @@ this GGUF smoke test does not compare the chat encodings.
 [qwen4]: https://github.com/ggml-org/llama.cpp/pull/33626
 [api]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/include/llama.h
 [debug]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/examples/debug/debug.cpp
+[graph]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/src/models/qwen4exp.cpp
