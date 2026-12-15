@@ -4,10 +4,10 @@
 
 namespace gfx900 {
 
-// One contiguous text sequence for the ISTA model's merged layer-0 DeltaNet.
+// One contiguous text sequence for the ISTA model's DeltaNet; layer must be 0 or 1.
 class DeltaNet {
 public:
-    explicit DeltaNet(const GgufFile& weights);
+    explicit DeltaNet(const GgufFile& weights, std::size_t layer = 0);
     void step(std::span<const float, model_width> input, std::span<float, model_width> output);
 
 private:

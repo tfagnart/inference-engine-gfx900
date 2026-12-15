@@ -6,10 +6,10 @@ namespace gfx900 {
 
 using ExpertIds = std::array<std::size_t, 8>;
 
-// ISTA layer 0: eight routed experts plus one sigmoid-gated shared expert.
+// Eight routed experts plus one sigmoid-gated shared expert; layer must be 0 or 1.
 class Moe {
 public:
-    explicit Moe(const GgufFile& weights);
+    explicit Moe(const GgufFile& weights, std::size_t layer = 0);
     ExpertIds step(std::span<const float, model_width> input, std::span<float, model_width> output) const;
 
 private:

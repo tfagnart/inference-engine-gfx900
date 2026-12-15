@@ -25,15 +25,18 @@ void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down
 
 } // namespace
 
-Moe::Moe(const GgufFile& weights)
-    : router_(require_tensor(weights, "blk.0.ffn_gate_inp.weight", 0, {model_width, expert_count})),
-      expert_gate_(require_tensor(weights, "blk.0.ffn_gate_exps.weight", 16, {model_width, expert_width, expert_count})),
-      expert_up_(require_tensor(weights, "blk.0.ffn_up_exps.weight", 16, {model_width, expert_width, expert_count})),
-      expert_down_(require_tensor(weights, "blk.0.ffn_down_exps.weight", 21, {expert_width, model_width, expert_count})),
-      shared_router_(require_tensor(weights, "blk.0.ffn_gate_inp_shexp.weight", 0, {model_width})),
-      shared_gate_(require_tensor(weights, "blk.0.ffn_gate_shexp.weight", 8, {model_width, expert_width})),
-      shared_up_(require_tensor(weights, "blk.0.ffn_up_shexp.weight", 8, {model_width, expert_width})),
-      shared_down_(require_tensor(weights, "blk.0.ffn_down_shexp.weight", 8, {expert_width, model_width})) {
+Moe::Moe(const GgufFile& weights, std::size_t layer)
+    : router_(require_tensor(weights, linear_block(layer) + "ffn_gate_inp.weight", 0, {model_width, expert_count})),
+      expert_gate_(require_tensor(weights, linear_block(layer) + "ffn_gate_exps.weight", layer == 0 ? 16 : 29,
+                                  {model_width, expert_width, expert_count})),
+      expert_up_(require_tensor(weights, linear_block(layer) + "ffn_up_exps.weight", layer == 0 ? 16 : 29,
+                                {model_width, expert_width, expert_count})),
+      expert_down_(require_tensor(weights, linear_block(layer) + "ffn_down_exps.weight", layer == 0 ? 21 : 16,
+                                  {expert_width, model_width, expert_count})),
+      shared_router_(require_tensor(weights, linear_block(layer) + "ffn_gate_inp_shexp.weight", 0, {model_width})),
+      shared_gate_(require_tensor(weights, linear_block(layer) + "ffn_gate_shexp.weight", 8, {model_width, expert_width})),
+      shared_up_(require_tensor(weights, linear_block(layer) + "ffn_up_shexp.weight", 8, {model_width, expert_width})),
+      shared_down_(require_tensor(weights, linear_block(layer) + "ffn_down_shexp.weight", 8, {expert_width, model_width})) {
     const float scale = weights.metadata_float32("qwen4exp.expert_weights_scale").value_or(1.0f);
     // ggml treats expert_weights_scale 0 as 1, so accept both.
     if (weights.metadata_unsigned("qwen4exp.expert_used_count") != std::tuple_size_v<ExpertIds> ||

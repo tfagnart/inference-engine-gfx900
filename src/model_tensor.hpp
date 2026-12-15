@@ -10,6 +10,13 @@
 
 namespace gfx900 {
 
+inline std::string linear_block(std::size_t layer) {
+    if (layer > 1) {
+        throw std::runtime_error("unsupported Qwen4 linear layer: " + std::to_string(layer));
+    }
+    return layer == 0 ? "blk.0." : "blk.1.";
+}
+
 inline const GgufTensor& require_tensor(const GgufFile& weights, std::string_view name, std::uint32_t type,
                                         std::initializer_list<std::uint64_t> shape) {
     const auto& tensor = weights.tensor(name);

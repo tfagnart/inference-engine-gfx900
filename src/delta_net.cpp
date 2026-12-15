@@ -9,19 +9,23 @@
 
 namespace gfx900 {
 
-DeltaNet::DeltaNet(const GgufFile& weights)
-    : qkv_gate_(require_tensor(weights, "blk.0.attn_qkv_gate.weight", 12, {model_width, channels + value_width})),
-      beta_alpha_(require_tensor(weights, "blk.0.ssm_beta_alpha.weight", 30, {model_width, value_heads * 2})),
-      output_(require_tensor(weights, "blk.0.ssm_out.weight", 14, {value_width, model_width})),
+DeltaNet::DeltaNet(const GgufFile& weights, std::size_t layer)
+    : qkv_gate_(require_tensor(weights, linear_block(layer) + "attn_qkv_gate.weight", layer == 0 ? 12 : 23,
+                               {model_width, channels + value_width})),
+      beta_alpha_(require_tensor(weights, linear_block(layer) + "ssm_beta_alpha.weight", 30,
+                                 {model_width, value_heads * 2})),
+      output_(require_tensor(weights, linear_block(layer) + "ssm_out.weight", layer == 0 ? 14 : 13,
+                             {value_width, model_width})),
       epsilon_(weights.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(0.0f)),
       state_(value_heads * head_width * head_width) {
     if (!std::isfinite(epsilon_) || epsilon_ <= 0.0f) {
         throw std::runtime_error("invalid Qwen4 RMSNorm epsilon");
     }
-    read_float_tensor(weights, "blk.0.ssm_conv1d.weight", {taps, channels}, conv_);
-    read_float_tensor(weights, "blk.0.ssm_a", {value_heads}, decay_);
-    read_float_tensor(weights, "blk.0.ssm_dt.bias", {value_heads}, bias_);
-    read_float_tensor(weights, "blk.0.ssm_norm.weight", {head_width}, norm_);
+    const auto prefix = linear_block(layer);
+    read_float_tensor(weights, prefix + "ssm_conv1d.weight", {taps, channels}, conv_);
+    read_float_tensor(weights, prefix + "ssm_a", {value_heads}, decay_);
+    read_float_tensor(weights, prefix + "ssm_dt.bias", {value_heads}, bias_);
+    read_float_tensor(weights, prefix + "ssm_norm.weight", {head_width}, norm_);
 }
 
 void DeltaNet::step(std::span<const float, model_width> input, std::span<float, model_width> output) {
