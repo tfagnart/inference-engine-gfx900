@@ -1,5 +1,9 @@
 #include "gguf.hpp"
+#include "ngram.hpp"
+#include "token_embedding.hpp"
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,14 +39,28 @@ void append_string(std::vector<std::byte>& bytes, std::string_view text) {
     }
 }
 
-std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
-                              std::uint64_t rows = 2) {
+std::vector<std::byte> gguf_header(std::uint64_t metadata_count) {
     std::vector<std::byte> bytes;
     append_uint(bytes, 0x46554747, 4); // GGUF
     append_uint(bytes, 3, 4);         // Version
     append_uint(bytes, 1, 8);         // Tensor count
-    append_uint(bytes, 4, 8);         // Metadata count
+    append_uint(bytes, metadata_count, 8);
+    return bytes;
+}
 
+void append_matrix(std::vector<std::byte>& bytes, std::string_view name, std::uint64_t width,
+                   std::uint64_t rows, std::uint32_t type, std::uint64_t offset = 0) {
+    append_string(bytes, name);
+    append_uint(bytes, 2, 4);
+    append_uint(bytes, width, 8);
+    append_uint(bytes, rows, 8);
+    append_uint(bytes, type, 4);
+    append_uint(bytes, offset, 8);
+}
+
+std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
+                              std::uint64_t rows = 2) {
+    auto bytes = gguf_header(4);
     append_string(bytes, "general.architecture");
     append_uint(bytes, 8, 4);         // String
     append_string(bytes, "qwen4exp");
@@ -59,12 +77,7 @@ std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor
     append_uint(bytes, 5, 4);         // INT32
     append_uint(bytes, 912, 4);
 
-    append_string(bytes, "per_layer_token_embd.weight");
-    append_uint(bytes, 2, 4);         // Dimensions
-    append_uint(bytes, row_size, 8);
-    append_uint(bytes, rows, 8);
-    append_uint(bytes, 8, 4);         // Q8_0
-    append_uint(bytes, tensor_offset, 8);
+    append_matrix(bytes, "per_layer_token_embd.weight", row_size, rows, 8, tensor_offset);
     bytes.resize((bytes.size() + 63) / 64 * 64);
     bytes.resize(bytes.size() + 2 * 4 * 34, std::byte{0x2a});
     return bytes;
@@ -108,6 +121,105 @@ void expect_rejected(const Fixture& fixture, std::span<const std::byte> bytes, s
     throw std::runtime_error(std::string(message));
 }
 
+void append_u64_array(std::vector<std::byte>& bytes, std::string_view key,
+                      std::span<const std::uint64_t> values) {
+    append_string(bytes, key);
+    append_uint(bytes, 9, 4);     // ARRAY
+    append_uint(bytes, 10, 4);    // UINT64
+    append_uint(bytes, values.size(), 8);
+    for (const auto value : values) {
+        append_uint(bytes, value, 8);
+    }
+}
+
+void append_u32(std::vector<std::byte>& bytes, std::string_view key, std::uint32_t value) {
+    append_string(bytes, key);
+    append_uint(bytes, 4, 4);
+    append_uint(bytes, value, 4);
+}
+
+void test_embeddings() {
+    constexpr std::uint32_t eos = 4;
+    constexpr std::array<std::uint64_t, 3> multipliers{UINT64_MAX, 3, 7};
+    std::array<std::uint64_t, 16> offsets{};
+    std::array<std::uint64_t, 16> sizes{};
+    for (std::size_t head = 0; head < offsets.size(); ++head) {
+        offsets[head] = head * 5;
+        sizes[head] = 5;
+    }
+    Fixture weights_fixture;
+    auto weights_data = gguf_header(6);
+    append_u32(weights_data, "qwen4exp.ple.ngram_size", 3);
+    append_u32(weights_data, "qwen4exp.ple.heads_per_ngram", 8);
+    append_u32(weights_data, "qwen4exp.ple.eos_token_id", eos);
+    append_u64_array(weights_data, "qwen4exp.ple.layer_multipliers", multipliers);
+    append_u64_array(weights_data, "qwen4exp.ple.head_offsets", offsets);
+    append_u64_array(weights_data, "qwen4exp.ple.head_vocab_sizes", sizes);
+    append_matrix(weights_data, "token_embd.weight", 2048, 5, 30); // BF16
+    weights_data.resize((weights_data.size() + 31) / 32 * 32);
+    weights_data.resize(weights_data.size() + 2048 * 2);
+    append_uint(weights_data, 0xc020, 2); // First value of token 1: -2.5
+    append_uint(weights_data, 0x8000, 2); // Negative zero
+    weights_data.resize(weights_data.size() + 4 * 2048 * 2 - 4);
+    weights_fixture.write(weights_data);
+
+    Fixture ngram_fixture;
+    auto ngram_data = gguf_header(0);
+    append_matrix(ngram_data, "per_layer_token_embd.weight", 128, 80, 8); // Q8_0
+    ngram_data.resize((ngram_data.size() + 31) / 32 * 32);
+    constexpr std::array<std::uint16_t, 4> scales{0x3800, 0x0001, 0x8000, 0x7bff};
+    for (unsigned row = 0; row < 80; ++row) {
+        for (const auto scale : scales) {
+            append_uint(ngram_data, scale, 2);
+            ngram_data.push_back(static_cast<std::byte>(row));
+            ngram_data.push_back(std::byte{0xfc}); // int8: -4
+            ngram_data.resize(ngram_data.size() + 30);
+        }
+    }
+    ngram_fixture.write(ngram_data);
+
+    const gfx900::GgufFile weights(weights_fixture.path());
+    const gfx900::GgufFile shard(ngram_fixture.path());
+    const auto metadata = weights.metadata_uint64_array("qwen4exp.ple.layer_multipliers");
+    check(metadata && metadata->size() == 3 && metadata->front() == UINT64_MAX, "UINT64 array");
+    check(!weights.metadata_uint64_array("qwen4exp.ple.eos_token_id"), "array type check");
+
+    std::array<float, 2048> output{};
+    const gfx900::TokenEmbedding embedding(weights);
+    embedding.read(1, output);
+    check(output[0] == -2.5f && output[1] == 0.0f && std::signbit(output[1]), "BF16 values");
+    bool rejected_token = false;
+    try {
+        embedding.read(5, output);
+    } catch (const std::exception&) {
+        rejected_token = true;
+    }
+    check(rejected_token, "accepted out-of-range token");
+
+    const gfx900::Ngram ngram(weights, shard);
+    const auto start = ngram.rows(2, {});
+    check(start[0] == 2 && start[8] == 43, "hashed bigram/trigram with uint64 wrap");
+    constexpr std::array history{1u, eos};
+    constexpr std::array previous{1u, 3u};
+    check(ngram.rows(2, history) == start, "EOS must reset older history");
+    check(ngram.rows(eos, previous)[8] == 42, "current EOS must retain history");
+    ngram.gather(start, output);
+    check(output[0] == 1.0f && output[1] == -2.0f && output[1024] == 21.5f, "Q8_0 values and head order");
+    check(output[32] == 0x1.0p-23f && output[64] == 0.0f && std::signbit(output[64])
+              && output[96] == 131008.0f,
+          "Q8_0 FP16 edge values");
+    const auto previous_output = output;
+    auto invalid = start;
+    invalid.back() = 80;
+    bool rejected_row = false;
+    try {
+        ngram.gather(invalid, output);
+    } catch (const std::exception&) {
+        rejected_row = true;
+    }
+    check(rejected_row && output == previous_output, "invalid row modified the output");
+}
+
 } // namespace
 
 int main() {
@@ -139,6 +251,7 @@ int main() {
         auto gap = sample(128, 64);
         gap.resize(gap.size() + 64);
         expect_rejected(fixture, gap, "accepted gap before the first tensor");
+        test_embeddings();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

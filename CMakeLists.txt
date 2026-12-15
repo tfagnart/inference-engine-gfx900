@@ -11,9 +11,16 @@ target_include_directories(gfx900-gguf PUBLIC src)
 add_executable(gfx900-inspect src/inspect.cpp)
 target_link_libraries(gfx900-inspect PRIVATE gfx900-gguf)
 
+add_library(gfx900-embeddings STATIC src/ngram.cpp src/token_embedding.cpp)
+target_link_libraries(gfx900-embeddings PUBLIC gfx900-gguf)
+target_compile_options(gfx900-embeddings PRIVATE -mf16c)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(gguf-test tests/gguf.cpp)
-    target_link_libraries(gguf-test PRIVATE gfx900-gguf)
+    target_link_libraries(gguf-test PRIVATE gfx900-embeddings)
     add_test(NAME gguf-reader COMMAND gguf-test)
+
+    add_executable(gfx900-check-embeddings tests/reference_embeddings.cpp)
+    target_link_libraries(gfx900-check-embeddings PRIVATE gfx900-embeddings)
 endif()
