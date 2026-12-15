@@ -13,3 +13,16 @@ Placer ces fichiers dans `models/` :
 ## Chaîne de compilation
 
 G++ et CMake pour le code C++, SDK HIP compatible `gfx900` pour les kernels de la Vega. Vulkan/RADV sert de référence pour les mesures sur la même carte.
+
+## Vérifier les fichiers du modèle
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/gfx900-inspect models
+```
+
+Le lecteur fait un `mmap` en lecture seule. La commande vérifie les en-têtes et les plages de tenseurs sans parcourir les données des poids ni allouer de VRAM. À ce stade elle ne génère pas de tokens.
+
+Voir [l’architecture et les sources](docs/architecture.md) et [la référence CPU](tools/reference/README.md) pour reproduire les premiers logits avec `llama.cpp`.
