@@ -61,6 +61,7 @@ enum class ValueType : std::uint32_t {
     uint16 = 2,
     uint32 = 4,
     int32 = 5,
+    float32 = 6,
     boolean = 7,
     string = 8,
     array = 9,
@@ -261,6 +262,9 @@ GgufFile::GgufFile(const std::filesystem::path& path) : mapping_(std::make_uniqu
         case ValueType::int32:
             it->second = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(cursor.number(width)));
             break;
+        case ValueType::float32:
+            it->second = std::bit_cast<float>(static_cast<std::uint32_t>(cursor.number(width)));
+            break;
         case ValueType::string:
             it->second = cursor.string();
             break;
@@ -376,6 +380,16 @@ std::optional<std::int32_t> GgufFile::metadata_int32(std::string_view key) const
     const auto it = metadata_.find(key);
     if (it != metadata_.end()) {
         if (const auto value = std::get_if<std::int32_t>(&it->second)) {
+            return *value;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<float> GgufFile::metadata_float32(std::string_view key) const {
+    const auto it = metadata_.find(key);
+    if (it != metadata_.end()) {
+        if (const auto value = std::get_if<float>(&it->second)) {
             return *value;
         }
     }

@@ -25,6 +25,8 @@ Le modèle texte enchaîne 30 couches Gated DeltaNet et 10 couches Qwen Sparse A
 
 Le graphe de référence initialise quatre branches résiduelles à partir du même embedding de token. Dans chaque couche, il mélange les branches avant l’attention et avant le MoE, puis réinjecte la sortie dans les branches. Pour comparer une implémentation couche par couche, les sorties nommées `model.input_embed`, `hc_init` et `l_last` donnent des points de contrôle avant et après ces mélanges.
 
+Sur la couche 0, le moteur applique RMSNorm séparément à chaque branche, puis les projections Q8_0 de rang 256 et les portes sigmoïdes. Le tenseur fusionné `down_inject` contient les 256 lignes de projection, puis les quatre coefficients de réinjection. Sur les cinq tokens de référence, l’écart absolu maximal est de `4,77 × 10⁻⁷` sur les entrées mélangées et les branches réinjectées. Le contrôle utilise les sorties DeltaNet et MoE de `llama.cpp`.
+
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
 
 ## Sources

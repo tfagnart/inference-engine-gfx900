@@ -1,7 +1,8 @@
 #include "ngram.hpp"
 
+#include "q8_0.hpp"
+
 #include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -14,11 +15,8 @@ namespace {
 // per_layer_token_embd.weight is [128, rows] Q8_0: one row per hashed n-gram index, 128 values
 // per head, quantized as 4 blocks of 34 bytes (FP16 scale + 32 int8) each.
 constexpr std::size_t head_dim = 128;
-constexpr std::size_t block_elements = 32;
-constexpr std::size_t block_bytes = 34;
-constexpr std::size_t blocks_per_row = head_dim / block_elements;
-constexpr std::size_t row_bytes = blocks_per_row * block_bytes;
-constexpr std::uint32_t q8_0_type = 8;
+constexpr std::size_t blocks_per_row = head_dim / q8_0::elements;
+constexpr std::size_t row_bytes = blocks_per_row * q8_0::block_bytes;
 constexpr std::size_t head_count = 16;
 constexpr std::size_t heads_per_ngram = 8;
 constexpr std::size_t ngram_size = 3;
@@ -42,14 +40,10 @@ std::span<const std::uint64_t> require_array(const GgufFile& weights, std::strin
 
 void dequantize_row(const std::span<const std::byte> row, float* output) {
     for (std::size_t block = 0; block < blocks_per_row; ++block) {
-        const std::byte* base = row.data() + block * block_bytes;
-        const std::uint16_t half = std::to_integer<std::uint16_t>(base[0])
-                                 | (std::to_integer<std::uint16_t>(base[1]) << 8);
-        const float scale = static_cast<float>(std::bit_cast<_Float16>(half));
-        for (std::size_t i = 0; i < block_elements; ++i) {
-            const std::int8_t quantized =
-                static_cast<std::int8_t>(static_cast<std::uint8_t>(base[sizeof(half) + i]));
-            output[block * block_elements + i] = scale * static_cast<float>(quantized);
+        const std::byte* base = row.data() + block * q8_0::block_bytes;
+        const float scale = q8_0::scale(base);
+        for (std::size_t i = 0; i < q8_0::elements; ++i) {
+            output[block * q8_0::elements + i] = scale * q8_0::value(base, i);
         }
     }
 }
@@ -74,7 +68,7 @@ Ngram::Ngram(const GgufFile& weights, const GgufFile& shard) {
     std::ranges::copy(sizes, sizes_);
 
     const GgufTensor& tensor = shard.tensor("per_layer_token_embd.weight");
-    if (tensor.type != q8_0_type) {
+    if (tensor.type != q8_0::type) {
         throw std::runtime_error("per_layer_token_embd.weight must be Q8_0 (type 8)");
     }
     if (tensor.shape.size() != 2 || tensor.shape[0] != head_dim) {

@@ -3,6 +3,7 @@
 #include "token_embedding.hpp"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -60,7 +61,7 @@ void append_matrix(std::vector<std::byte>& bytes, std::string_view name, std::ui
 
 std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
                               std::uint64_t rows = 2) {
-    auto bytes = gguf_header(4);
+    auto bytes = gguf_header(5);
     append_string(bytes, "general.architecture");
     append_uint(bytes, 8, 4);         // String
     append_string(bytes, "qwen4exp");
@@ -76,6 +77,9 @@ std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor
     append_string(bytes, "split.tensors.count");
     append_uint(bytes, 5, 4);         // INT32
     append_uint(bytes, 912, 4);
+    append_string(bytes, "qwen4exp.attention.layer_norm_rms_epsilon");
+    append_uint(bytes, 6, 4);         // FLOAT32
+    append_uint(bytes, std::bit_cast<std::uint32_t>(1e-6f), 4);
 
     append_matrix(bytes, "per_layer_token_embd.weight", row_size, rows, 8, tensor_offset);
     bytes.resize((bytes.size() + 63) / 64 * 64);
@@ -232,6 +236,9 @@ int main() {
             check(file.metadata_string("general.architecture") == "qwen4exp", "architecture");
             check(file.metadata_unsigned("general.alignment") == 64, "alignment");
             check(file.metadata_int32("split.tensors.count") == 912, "signed tensor count");
+            check(file.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon") == 1e-6f,
+                  "RMSNorm epsilon");
+            check(!file.metadata_float32("split.tensors.count"), "signed integer read as float");
             check(!file.metadata_unsigned("split.tensors.count"), "integer type check");
             check(!file.metadata_string("tokenizer.ggml.tokens"), "string type check");
             check(!file.metadata_unsigned("missing"), "absent key");

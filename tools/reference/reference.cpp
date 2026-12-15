@@ -1,6 +1,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cmath>
@@ -32,6 +33,29 @@ struct embedding_capture {
     std::vector<float> token;
     std::vector<std::int32_t> rows;
     std::vector<float> ple;
+};
+
+struct layer_tensor {
+    std::string_view name;
+    std::string_view label;
+    int width;
+    std::vector<float> values;
+};
+
+struct layer_capture {
+    std::exception_ptr error;
+    int n_tokens = 0;
+    std::array<layer_tensor, 9> tensors{{
+        {"hc_init", "hc_init", 8192, {}},
+        {"hc_mixed-0", "hc_attn_input", 2048, {}},
+        {"hc_inject-0", "hc_attn_inject", 4, {}},
+        {"linear_attn_out-0", "linear_attn_out", 2048, {}},
+        {"hc_combine-0", "hc_after_attn", 8192, {}},
+        {"hc_mixed-0", "hc_ffn_input", 2048, {}},
+        {"hc_inject-0", "hc_ffn_inject", 4, {}},
+        {"ffn_out-0", "ffn_out", 2048, {}},
+        {"l_last-0", "l_last", 8192, {}},
+    }};
 };
 
 template<typename T>
@@ -69,6 +93,37 @@ static bool embedding_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexc
     return true;
 }
 
+static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept {
+    auto & cap = *static_cast<layer_capture *>(user_data);
+    // Attention and FFN re-use the graph names; they run in that order.
+    const auto item = std::find_if(cap.tensors.begin(), cap.tensors.end(), [t](const auto & item) {
+        return item.values.empty() && item.name == t->name;
+    });
+    if (ask) {
+        return !cap.error && item != cap.tensors.end();
+    }
+
+    try {
+        const auto count = item->width * cap.n_tokens;
+        if (item->width == 4) {
+            // The four injection coefficients per token are a view of the merged projection.
+            if (t->type != GGML_TYPE_F32 || t->ne[0] != 4 || t->ne[1] != cap.n_tokens
+                || ggml_nelements(t) != count || t->nb[0] != sizeof(float)) {
+                throw std::runtime_error("unexpected hyper-connection injection layout");
+            }
+            item->values.resize(count);
+            for (int i = 0; i < cap.n_tokens; ++i) {
+                ggml_backend_tensor_get(t, item->values.data() + i * 4, i * t->nb[1], 4 * sizeof(float));
+            }
+        } else {
+            capture_tensor(t, GGML_TYPE_F32, count, item->values);
+        }
+    } catch (...) {
+        cap.error = std::current_exception();
+    }
+    return true;
+}
+
 static const float * decode(llama_context * ctx, llama_batch_ext * batch,
                             const llama_token * tokens, int count, llama_pos start) {
     llama_batch_ext_clear(batch);
@@ -95,7 +150,7 @@ static const float * decode(llama_context * ctx, llama_batch_ext * batch,
     return logits;
 }
 
-static void run(const char * model_path, int steps, bool all_logits, bool embeddings) {
+static void run(const char * model_path, int steps, std::string_view mode) {
     ggml_backend_dev_t offload_devices[] = {nullptr};
     auto mp = llama_model_default_params();
     mp.devices = offload_devices;
@@ -127,10 +182,15 @@ static void run(const char * model_path, int steps, bool all_logits, bool embedd
     cp.n_threads = cp.n_threads_batch = threads;
     cp.offload_kqv = cp.op_offload = false;
     embedding_capture capture;
-    if (embeddings) {
+    layer_capture layer;
+    if (mode == "--embeddings") {
         capture.n_tokens = n_prompt;
         cp.cb_eval = embedding_cb_eval;
         cp.cb_eval_user_data = &capture;
+    } else if (mode == "--layer0") {
+        layer.n_tokens = n_prompt;
+        cp.cb_eval = layer_cb_eval;
+        cp.cb_eval_user_data = &layer;
     }
     const std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), cp), llama_free);
@@ -157,7 +217,7 @@ static void run(const char * model_path, int steps, bool all_logits, bool embedd
     std::cout << '\n';
 
     const float * logits = decode(ctx.get(), batch.get(), prompt_ids.data(), n_prompt, 0);
-    if (embeddings) {
+    if (mode == "--embeddings") {
         if (capture.error) {
             std::rethrow_exception(capture.error);
         }
@@ -172,6 +232,18 @@ static void run(const char * model_path, int steps, bool all_logits, bool embedd
         }
         for (size_t i = 0; i < capture.ple.size(); ++i) {
             std::cout << "ngram_embedding\t" << i << '\t' << capture.ple[i] << '\n';
+        }
+    } else if (mode == "--layer0") {
+        if (layer.error) {
+            std::rethrow_exception(layer.error);
+        }
+        for (const auto & tensor : layer.tensors) {
+            if (tensor.values.empty()) {
+                throw std::runtime_error("missing layer 0 tensor: " + std::string(tensor.label));
+            }
+            for (size_t i = 0; i < tensor.values.size(); ++i) {
+                std::cout << tensor.label << '\t' << i << '\t' << tensor.values[i] << '\n';
+            }
         }
     }
     for (int step = 1; step <= steps; ++step) {
@@ -200,7 +272,7 @@ static void run(const char * model_path, int steps, bool all_logits, bool embedd
                 const auto id = ids[rank];
                 std::cout << "top_logit\t" << id << '\t' << logits[id] << '\n';
             }
-            if (all_logits) {
+            if (mode == "--all-logits") {
                 for (llama_token id = 0; id < n_vocab; ++id) {
                     std::cout << "logit\t" << id << '\t' << logits[id] << '\n';
                 }
@@ -221,9 +293,9 @@ static void run(const char * model_path, int steps, bool all_logits, bool embedd
 
 int main(int argc, char ** argv) {
     int steps = 1;
-    const bool all_logits = argc == 4 && std::string_view(argv[3]) == "--all-logits";
-    const bool embeddings = argc == 4 && std::string_view(argv[3]) == "--embeddings";
-    bool valid = argc >= 2 && (argc <= 3 || all_logits || embeddings);
+    const std::string_view mode = argc == 4 ? argv[3] : "";
+    bool valid = argc >= 2 && (argc <= 3 || mode == "--all-logits" || mode == "--embeddings"
+                              || mode == "--layer0");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -231,14 +303,14 @@ int main(int argc, char ** argv) {
         valid = valid && parsed.ec == std::errc{} && parsed.ptr == end && steps >= 1 && steps <= 32;
     }
     if (!valid) {
-        std::cerr << "usage: " << argv[0] << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings]]\n";
+        std::cerr << "usage: " << argv[0] << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0]]\n";
         return 2;
     }
 
     llama_backend_init();
     int status = 0;
     try {
-        run(argv[1], steps, all_logits, embeddings);
+        run(argv[1], steps, mode);
     } catch (const std::exception & error) {
         std::cerr << "reference: " << error.what() << '\n';
         status = 1;

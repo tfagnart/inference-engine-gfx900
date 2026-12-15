@@ -1,9 +1,9 @@
 #include "gguf.hpp"
 #include "ngram.hpp"
+#include "reference_tsv.hpp"
 #include "token_embedding.hpp"
 
 #include <array>
-#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -16,38 +16,16 @@
 
 namespace {
 
+using reference_tsv::append_value;
+using reference_tsv::field;
+using reference_tsv::number;
+
 struct Reference {
     std::vector<std::uint32_t> tokens;
     std::vector<std::uint32_t> rows;
     std::vector<float> token_embedding;
     std::vector<float> ngram_embedding;
 };
-
-std::string_view field(std::string_view& line) {
-    const auto tab = line.find('\t');
-    const auto value = line.substr(0, tab);
-    line.remove_prefix(tab == std::string_view::npos ? line.size() : tab + 1);
-    return value;
-}
-
-template<typename Number>
-Number number(std::string_view value) {
-    Number result{};
-    const auto end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, result);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
-        throw std::runtime_error("invalid reference value: " + std::string(value));
-    }
-    return result;
-}
-
-template<typename Number>
-void append_value(std::vector<Number>& values, std::string_view line) {
-    if (number<std::size_t>(field(line)) != values.size()) {
-        throw std::runtime_error("out-of-order value in reference");
-    }
-    values.push_back(number<Number>(line));
-}
 
 Reference load_reference(const char* path) {
     std::ifstream input(path);

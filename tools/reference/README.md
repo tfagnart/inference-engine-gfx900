@@ -52,7 +52,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 ' < tools/reference/reference.cpp
 ```
 
-Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings]]`.
+Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0]]`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -142,6 +142,22 @@ GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --embeddings \
 
 On the ISTA shards, all 80 PLE row IDs and all 20,480 float values matched
 exactly for the five prompt tokens (10,240 values per embedding family).
+
+`--layer0` captures the first decode's residual streams, mixed inputs,
+injection logits and DeltaNet/MoE outputs. Use the same scratch setup:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-hyper-connection
+GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --layer0 \
+    > layer0.tsv 2> layer0.log
+"$project/build/gfx900-check-hyper-connection" "$model" layer0.tsv
+```
+
+The checker feeds the captured DeltaNet and MoE outputs into the engine's
+hyper-connections. On the five ISTA prompt tokens, the four initial streams
+matched exactly. Maximum absolute error was `4.77e-7` for a mixed input or a
+recombined stream and `1.53e-5` for an injection logit. The checker allows
+for different float accumulation orders in the CPU Q8_0 matmuls.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

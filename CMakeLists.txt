@@ -15,6 +15,10 @@ add_library(gfx900-embeddings STATIC src/ngram.cpp src/token_embedding.cpp)
 target_link_libraries(gfx900-embeddings PUBLIC gfx900-gguf)
 target_compile_options(gfx900-embeddings PRIVATE -mf16c)
 
+add_library(gfx900-layer STATIC src/hyper_connection.cpp)
+target_link_libraries(gfx900-layer PUBLIC gfx900-gguf)
+target_compile_options(gfx900-layer PRIVATE -mf16c)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(gguf-test tests/gguf.cpp)
@@ -23,4 +27,7 @@ if(BUILD_TESTING)
 
     add_executable(gfx900-check-embeddings tests/reference_embeddings.cpp)
     target_link_libraries(gfx900-check-embeddings PRIVATE gfx900-embeddings)
+
+    add_executable(gfx900-check-hyper-connection tests/reference_hyper_connection.cpp)
+    target_link_libraries(gfx900-check-hyper-connection PRIVATE gfx900-layer gfx900-embeddings)
 endif()
