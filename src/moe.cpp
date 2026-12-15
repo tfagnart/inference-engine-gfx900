@@ -1,0 +1,87 @@
+#include "moe.hpp"
+
+#include "cpu_matvec.hpp"
+#include "model_math.hpp"
+#include "model_tensor.hpp"
+
+#include <numeric>
+
+namespace gfx900 {
+namespace {
+
+constexpr std::size_t expert_count = 256;
+constexpr std::size_t expert_width = 512;
+
+void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down, std::size_t id,
+            std::span<const float, model_width> input, std::span<float, model_width> output) {
+    std::array<float, expert_width> gated, lifted;
+    cpu_matvec(gate, input, gated, id);
+    cpu_matvec(up, input, lifted, id);
+    for (std::size_t i = 0; i < expert_width; ++i) {
+        gated[i] = silu(gated[i]) * lifted[i];
+    }
+    cpu_matvec(down, gated, output, id);
+}
+
+} // namespace
+
+Moe::Moe(const GgufFile& weights)
+    : router_(require_tensor(weights, "blk.0.ffn_gate_inp.weight", 0, {model_width, expert_count})),
+      expert_gate_(require_tensor(weights, "blk.0.ffn_gate_exps.weight", 16, {model_width, expert_width, expert_count})),
+      expert_up_(require_tensor(weights, "blk.0.ffn_up_exps.weight", 16, {model_width, expert_width, expert_count})),
+      expert_down_(require_tensor(weights, "blk.0.ffn_down_exps.weight", 21, {expert_width, model_width, expert_count})),
+      shared_router_(require_tensor(weights, "blk.0.ffn_gate_inp_shexp.weight", 0, {model_width})),
+      shared_gate_(require_tensor(weights, "blk.0.ffn_gate_shexp.weight", 8, {model_width, expert_width})),
+      shared_up_(require_tensor(weights, "blk.0.ffn_up_shexp.weight", 8, {model_width, expert_width})),
+      shared_down_(require_tensor(weights, "blk.0.ffn_down_shexp.weight", 8, {expert_width, model_width})) {
+    const float scale = weights.metadata_float32("qwen4exp.expert_weights_scale").value_or(1.0f);
+    // ggml treats expert_weights_scale 0 as 1, so accept both.
+    if (weights.metadata_unsigned("qwen4exp.expert_used_count") != std::tuple_size_v<ExpertIds> ||
+        (scale != 0.0f && scale != 1.0f)) {
+        throw std::runtime_error("unsupported Qwen4 expert routing parameters");
+    }
+}
+
+ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, model_width> output) const {
+    std::array<float, expert_count> logits;
+    cpu_matvec(router_, input, logits);
+    if (!std::ranges::all_of(logits, [](float logit) { return std::isfinite(logit); })) {
+        throw std::runtime_error("non-finite expert routing logit");
+    }
+    std::array<std::size_t, expert_count> order;
+    std::iota(order.begin(), order.end(), 0);
+    ExpertIds chosen;
+    std::partial_sort_copy(order.begin(), order.end(), chosen.begin(), chosen.end(),
+                           [&logits](std::size_t a, std::size_t b) {
+                               return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+                           });
+
+    // Softmax across the selected subset equals full softmax followed by top-k renormalization.
+    std::array<float, std::tuple_size_v<ExpertIds>> probabilities;
+    float total = 0;
+    for (std::size_t i = 0; i < chosen.size(); ++i) {
+        probabilities[i] = std::exp(logits[chosen[i]] - logits[chosen[0]]);
+        total += probabilities[i];
+    }
+
+    // input may alias output, so accumulate locally and copy once at the end.
+    std::array<float, model_width> result, mixed{};
+    for (std::size_t i = 0; i < chosen.size(); ++i) {
+        expert(expert_gate_, expert_up_, expert_down_, chosen[i], input, result);
+        const float weight = probabilities[i] / total;
+        for (std::size_t j = 0; j < model_width; ++j) {
+            mixed[j] += weight * result[j];
+        }
+    }
+    expert(shared_gate_, shared_up_, shared_down_, 0, input, result);
+    std::array<float, 1> shared_gate;
+    cpu_matvec(shared_router_, input, shared_gate);
+    const float weight = sigmoid(shared_gate[0]);
+    for (std::size_t i = 0; i < model_width; ++i) {
+        mixed[i] += weight * result[i];
+    }
+    std::ranges::copy(mixed, output.begin());
+    return chosen;
+}
+
+} // namespace gfx900

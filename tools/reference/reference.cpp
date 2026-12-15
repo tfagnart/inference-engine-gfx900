@@ -45,7 +45,7 @@ struct layer_tensor {
 struct layer_capture {
     std::exception_ptr error;
     int n_tokens = 0;
-    std::array<layer_tensor, 9> tensors{{
+    std::array<layer_tensor, 10> tensors{{
         {"hc_init", "hc_init", 8192, {}},
         {"hc_mixed-0", "hc_attn_input", 2048, {}},
         {"hc_inject-0", "hc_attn_inject", 4, {}},
@@ -53,6 +53,7 @@ struct layer_capture {
         {"hc_combine-0", "hc_after_attn", 8192, {}},
         {"hc_mixed-0", "hc_ffn_input", 2048, {}},
         {"hc_inject-0", "hc_ffn_inject", 4, {}},
+        {"ffn_moe_topk-0", "ffn_experts", 8, {}},
         {"ffn_out-0", "ffn_out", 2048, {}},
         {"l_last-0", "l_last", 8192, {}},
     }};
@@ -93,6 +94,20 @@ static bool embedding_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexc
     return true;
 }
 
+template<typename T>
+static void capture_rows(const ggml_tensor * t, ggml_type type, int width, int n_rows, std::vector<float> & values) {
+    if (t->type != type || t->ne[0] != width || t->ne[1] != n_rows ||
+        ggml_nelements(t) != width * n_rows || t->nb[0] != sizeof(T)) {
+        throw std::runtime_error("unexpected layer 0 tensor view layout");
+    }
+    values.resize(width * n_rows);
+    std::array<T, 8> row;
+    for (int i = 0; i < n_rows; ++i) {
+        ggml_backend_tensor_get(t, row.data(), i * t->nb[1], width * sizeof(T));
+        std::copy_n(row.begin(), width, values.begin() + i * width);
+    }
+}
+
 static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept {
     auto & cap = *static_cast<layer_capture *>(user_data);
     // Attention and FFN re-use the graph names; they run in that order.
@@ -106,15 +121,9 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
     try {
         const auto count = item->width * cap.n_tokens;
         if (item->width == 4) {
-            // The four injection coefficients per token are a view of the merged projection.
-            if (t->type != GGML_TYPE_F32 || t->ne[0] != 4 || t->ne[1] != cap.n_tokens
-                || ggml_nelements(t) != count || t->nb[0] != sizeof(float)) {
-                throw std::runtime_error("unexpected hyper-connection injection layout");
-            }
-            item->values.resize(count);
-            for (int i = 0; i < cap.n_tokens; ++i) {
-                ggml_backend_tensor_get(t, item->values.data() + i * 4, i * t->nb[1], 4 * sizeof(float));
-            }
+            capture_rows<float>(t, GGML_TYPE_F32, item->width, cap.n_tokens, item->values);
+        } else if (item->label == "ffn_experts") {
+            capture_rows<std::int32_t>(t, GGML_TYPE_I32, item->width, cap.n_tokens, item->values);
         } else {
             capture_tensor(t, GGML_TYPE_F32, count, item->values);
         }

@@ -27,6 +27,16 @@ Le graphe de référence initialise quatre branches résiduelles à partir du m�
 
 Sur la couche 0, le moteur applique RMSNorm séparément à chaque branche, puis les projections Q8_0 de rang 256 et les portes sigmoïdes. Le tenseur fusionné `down_inject` contient les 256 lignes de projection, puis les quatre coefficients de réinjection. Sur les cinq tokens de référence, l’écart absolu maximal est de `4,77 × 10⁻⁷` sur les entrées mélangées et les branches réinjectées. Le contrôle utilise les sorties DeltaNet et MoE de `llama.cpp`.
 
+Le chemin CPU de la couche 0 conserve trois pas de convolution et un état
+DeltaNet par tête de valeur. Le MoE renormalise les poids des huit experts
+retenus et ajoute la sortie de l’expert partagé, modulée par une porte
+sigmoïde. Pour les produits matrice-vecteur, ce chemin utilise les kernels
+CPU de ggml ([licence MIT](https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/LICENSE))
+sur les poids GGUF mappés. Le graphe du moteur ne dépend pas de `libllama`.
+Le [contrôle de la couche 0 complète](../tools/reference/README.md) retrouve
+les 40 identifiants d’expert dans le même ordre et les 40 960 valeurs de
+sortie avec un écart absolu maximal de `4,77 × 10⁻⁷`.
+
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
 
 ## Sources

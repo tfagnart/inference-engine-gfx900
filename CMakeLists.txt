@@ -19,6 +19,14 @@ add_library(gfx900-layer STATIC src/hyper_connection.cpp)
 target_link_libraries(gfx900-layer PUBLIC gfx900-gguf)
 target_compile_options(gfx900-layer PRIVATE -mf16c)
 
+set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
+if(GFX900_LLAMA_CPP)
+    add_library(gfx900-layer0 STATIC src/layer0.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp)
+    target_include_directories(gfx900-layer0 PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
+    target_link_libraries(gfx900-layer0 PUBLIC gfx900-layer PRIVATE
+        "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(gguf-test tests/gguf.cpp)
@@ -30,4 +38,9 @@ if(BUILD_TESTING)
 
     add_executable(gfx900-check-hyper-connection tests/reference_hyper_connection.cpp)
     target_link_libraries(gfx900-check-hyper-connection PRIVATE gfx900-layer gfx900-embeddings)
+
+    if(TARGET gfx900-layer0)
+        add_executable(gfx900-check-layer0 tests/reference_layer0.cpp)
+        target_link_libraries(gfx900-check-layer0 PRIVATE gfx900-layer0 gfx900-embeddings)
+    endif()
 endif()

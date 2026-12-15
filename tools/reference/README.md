@@ -144,7 +144,8 @@ On the ISTA shards, all 80 PLE row IDs and all 20,480 float values matched
 exactly for the five prompt tokens (10,240 values per embedding family).
 
 `--layer0` captures the first decode's residual streams, mixed inputs,
-injection logits and DeltaNet/MoE outputs. Use the same scratch setup:
+injection logits, DeltaNet/MoE outputs and routed expert IDs. Use the same
+scratch setup:
 
 ```sh
 cmake --build "$project/build" --target gfx900-check-hyper-connection
@@ -158,6 +159,24 @@ hyper-connections. On the five ISTA prompt tokens, the four initial streams
 matched exactly. Maximum absolute error was `4.77e-7` for a mixed input or a
 recombined stream and `1.53e-5` for an injection logit. The checker allows
 for different float accumulation orders in the CPU Q8_0 matmuls.
+
+To also execute the entire first layer in the engine, build its CPU
+matrix-vector path against `libggml-cpu` and `libggml-base` from the pinned
+checkout:
+
+```sh
+cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$llama"
+cmake --build "$project/build" --target gfx900-check-layer0
+"$project/build/gfx900-check-layer0" "$model" layer0.tsv
+```
+
+The checker starts with an empty recurrent state and processes the five
+tokens in order. Only the trace generator uses `libllama` or loads the PLE
+shard; the first-layer check maps the first GGUF and reads layer-0 weights.
+
+On the Debian CPU build, the 40 routed expert IDs matched in order. The
+maximum absolute errors were `1.07e-6` for the DeltaNet output, `1.19e-7` for
+the MoE output, and `4.77e-7` for the complete layer's 40,960 output values.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

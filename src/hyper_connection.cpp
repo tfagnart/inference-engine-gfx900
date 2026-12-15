@@ -1,11 +1,12 @@
 #include "hyper_connection.hpp"
 
+#include "model_math.hpp"
+#include "model_tensor.hpp"
 #include "q8_0.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -15,19 +16,6 @@ namespace {
 constexpr std::size_t low_rank = 256;
 constexpr std::size_t total_width = residual_count * model_width;
 constexpr float stream_mean = 1.0f / residual_count;
-
-float sigmoid(float value) {
-    return 1.0f / (1.0f + std::exp(-value));
-}
-
-std::span<const std::byte> require_tensor(const GgufFile& weights, const std::string& name, std::uint32_t type,
-                                          const std::vector<std::uint64_t>& shape) {
-    const auto& tensor = weights.tensor(name);
-    if (tensor.type != type || tensor.shape != shape) {
-        throw std::runtime_error("unexpected hyper-connection tensor type or shape: " + name);
-    }
-    return tensor.bytes;
-}
 
 struct ActivationBlock {
     float scale;
@@ -89,26 +77,20 @@ ResidualStreams initial_residual(std::span<const float, model_width> embedding) 
 
 HyperConnection::HyperConnection(const GgufFile& weights, std::string_view prefix) {
     const std::string name(prefix);
-    const auto norm = require_tensor(weights, name + "_norm.weight", 0, {total_width});
+    read_float_tensor(weights, name + "_norm.weight", {total_width}, norm_);
     down_inject_ = require_tensor(weights, name + "_down_inject.weight", q8_0::type,
-                                  {total_width, low_rank + residual_count});
-    up_ = require_tensor(weights, name + "_up.weight", q8_0::type, {low_rank, total_width});
+                                  {total_width, low_rank + residual_count}).bytes;
+    up_ = require_tensor(weights, name + "_up.weight", q8_0::type, {low_rank, total_width}).bytes;
     epsilon_ = weights.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(0.0f);
     if (!std::isfinite(epsilon_) || epsilon_ <= 0.0f) {
         throw std::runtime_error("invalid Qwen4 RMSNorm epsilon");
     }
-    std::memcpy(norm_.data(), norm.data(), norm.size());
 }
 
 HyperConnectionMix HyperConnection::mix(const ResidualStreams& residual) const {
     ResidualStreams normalized;
     for (std::size_t start = 0; start < total_width; start += model_width) {
-        double sum_squares = 0;
-        for (std::size_t i = start; i < start + model_width; ++i) {
-            sum_squares += residual[i] * residual[i];
-        }
-        const float mean = static_cast<float>(sum_squares / model_width);
-        const float scale = 1.0f / std::sqrt(mean + epsilon_);
+        const float scale = rms_scale(std::span(residual).subspan(start, model_width), epsilon_);
         for (std::size_t i = start; i < start + model_width; ++i) {
             normalized[i] = residual[i] * scale * norm_[i];
         }
@@ -119,7 +101,7 @@ HyperConnectionMix HyperConnection::mix(const ResidualStreams& residual) const {
     std::array<float, low_rank> low;
     for (std::size_t i = 0; i < low.size(); ++i) {
         const float x = projected[i] * stream_mean;
-        low[i] = x * sigmoid(x);
+        low[i] = silu(x);
     }
     ResidualStreams gate;
     project(up_, low, gate);
