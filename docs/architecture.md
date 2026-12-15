@@ -23,6 +23,13 @@ Sur les cinq tokens de la [référence CPU](../tools/reference/README.md), les 8
 
 Le modèle texte enchaîne 30 couches Gated DeltaNet et 10 couches Qwen Sparse Attention, par groupes de trois couches linéaires suivies d’une couche sparse. Chaque couche dispose de 256 experts routés ; huit sont actifs par token, en plus de l’expert partagé. La table n-gram alimente la deuxième couche. Le shard principal contient un 41ᵉ bloc dédié à MTP ; la première référence utilise le décodage sans spéculation.
 
+L’en-tête du shard ISTA indique des formats différents pour un même rôle
+selon la couche : les projections DeltaNet mêlent Q4_K, Q5_K, Q6_K et
+IQ4_XS, tandis que les experts routés mêlent IQ1_M, IQ2 et IQ3. Tous les
+formats relevés dans le tronc disposent d’un produit scalaire dans le
+build ggml CPU épinglé. Les dimensions et le format doivent donc être
+vérifiés pour chaque tenseur chargé.
+
 Le graphe de référence initialise quatre branches résiduelles à partir du même embedding de token. Dans chaque couche, il mélange les branches avant l’attention et avant le MoE, puis réinjecte la sortie dans les branches. Pour comparer une implémentation couche par couche, les sorties nommées `model.input_embed`, `hc_init` et `l_last` donnent des points de contrôle avant et après ces mélanges.
 
 Sur la couche 0, le moteur applique RMSNorm séparément à chaque branche, puis les projections Q8_0 de rang 256 et les portes sigmoïdes. Le tenseur fusionné `down_inject` contient les 256 lignes de projection, puis les quatre coefficients de réinjection. Avec les kernels CPU de ggml, les entrées mélangées et les branches réinjectées correspondent exactement sur les cinq tokens de référence, en utilisant les sorties DeltaNet et MoE de `llama.cpp`.
@@ -54,6 +61,29 @@ la référence token par token. Entre ses deux modes, `llama.cpp` présente
 lui-même un écart maximal de `8,44 × 10⁻⁴` sur cette sortie.
 
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
+
+## Référence pour la première attention sparse (`blk.3`)
+
+Le GGUF ISTA marque `blk.3` comme non récurrent et lui donne un ratio de
+compression de 4. Le [graphe Qwen4](https://github.com/ggml-org/llama.cpp/blob/ad4b0a3092d6ceec471ec6c973adbba817380351/src/models/qwen4exp.cpp#L891)
+regroupe donc les clés brutes de l’indexeur par quatre positions
+consécutives. Il moyenne ces clés, applique RMSNorm, puis RoPE à la position
+du premier membre. Les quatre têtes de l’indexeur votent par la somme de
+leurs produits scalaires rectifiés, pondérés par `1/√128`.
+
+Le [cache hybride de référence](https://github.com/ggml-org/llama.cpp/blob/ad4b0a3092d6ceec471ec6c973adbba817380351/src/llama-memory-hybrid-idx.cpp#L937)
+rend un bloc visible dès que son quatrième token est présent. Les trois
+positions au plus du bloc incomplet sont toujours retenues. Le budget de
+2 048 positions pleines correspond à 512 blocs ; le premier bloc peut être
+écarté au 2 052ᵉ token. Pour un contrôle court, un budget de 8 dans la
+référence de test permet d’exercer la même sélection dès le 12ᵉ token.
+Comparer les positions retenues plutôt que l’ordre renvoyé par le top-k.
+
+L’attention a 16 têtes de requête et 2 de clé/valeur, de dimension 256.
+Chaque tête de requête a sa propre porte sigmoïde, appliquée avant la
+projection de sortie. L’IM-RoPE tourne 64 dimensions avec une base de
+10 000 000 et des sections `[11, 11, 10, 0]`. La configuration CPU de
+référence stocke les K/V et les clés d’indexeur en FP16.
 
 ## Sources
 
