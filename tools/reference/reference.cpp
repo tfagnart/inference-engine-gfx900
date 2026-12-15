@@ -137,7 +137,8 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
         const auto count = item->width * cap.n_tokens;
         if (item->width == 4) {
             capture_rows<float>(t, GGML_TYPE_F32, item->width, cap.n_tokens, item->values);
-        } else if (item->label == "ffn_experts" || item->label == "layer1_experts") {
+        } else if (item->label == "ffn_experts" || item->label == "layer1_experts" ||
+                   item->label == "layer2_experts") {
             capture_rows<std::int32_t>(t, GGML_TYPE_I32, item->width, cap.n_tokens, item->values);
         } else {
             capture_tensor(t, GGML_TYPE_F32, count, item->values);
@@ -204,9 +205,11 @@ static void run(const char * model_path, int steps, std::string_view mode) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    const bool serial = mode == "--layer1-serial";
-    const bool trace_layer1 = mode == "--layer1" || serial;
-    const std::string_view active_prompt = trace_layer1 ? layer1_prompt : prompt;
+    const bool serial = mode == "--layer1-serial" || mode == "--layer2-serial";
+    const bool trace_layer1 = mode == "--layer1" || mode == "--layer1-serial";
+    const bool trace_layer2 = mode == "--layer2" || mode == "--layer2-serial";
+    const bool trace_layers = trace_layer1 || trace_layer2;
+    const std::string_view active_prompt = trace_layers ? layer1_prompt : prompt;
     const int n_prompt = -llama_tokenize(vocab, active_prompt.data(), active_prompt.size(), nullptr, 0, true, false);
     if (n_vocab <= 0 || n_prompt <= 0 || n_prompt + steps > context_size) {
         throw std::runtime_error("invalid vocabulary or prompt size");
@@ -231,12 +234,23 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         capture.n_tokens = n_prompt;
         cp.cb_eval = embedding_cb_eval;
         cp.cb_eval_user_data = &capture;
-    } else if (mode == "--layer0" || trace_layer1) {
+    } else if (mode == "--layer0" || trace_layers) {
         layer.n_tokens = serial ? 1 : n_prompt;
         cp.cb_eval = layer_cb_eval;
         cp.cb_eval_user_data = &layer;
     }
-    if (trace_layer1) {
+    if (trace_layer2) {
+        // hc_mixed-2 runs twice per layer: once for attention, once for the FFN.
+        layer.tensors = {
+            {"l_last-1", "layer1_out", 8192, {}},
+            {"hc_mixed-2", "layer2_attn_input", 2048, {}},
+            {"linear_attn_out-2", "layer2_attn_out", 2048, {}},
+            {"hc_mixed-2", "layer2_ffn_input", 2048, {}},
+            {"ffn_moe_topk-2", "layer2_experts", 8, {}},
+            {"ffn_out-2", "layer2_ffn_out", 2048, {}},
+            {"l_last-2", "layer2_out", 8192, {}},
+        };
+    } else if (trace_layer1) {
         layer.tensors = {
             {"l_last-0", "layer0_out", 8192, {}},
             {"", "ple_residual", 8192, {}},
@@ -302,7 +316,7 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         for (size_t i = 0; i < capture.ple.size(); ++i) {
             std::cout << "ngram_embedding\t" << i << '\t' << capture.ple[i] << '\n';
         }
-    } else if (mode == "--layer0" || (trace_layer1 && !serial)) {
+    } else if (mode == "--layer0" || (trace_layers && !serial)) {
         write_layer(layer, 0);
     }
     for (int step = 1; step <= steps; ++step) {
@@ -354,7 +368,8 @@ int main(int argc, char ** argv) {
     int steps = 1;
     const std::string_view mode = argc == 4 ? argv[3] : "";
     bool valid = argc >= 2 && (argc <= 3 || mode == "--all-logits" || mode == "--embeddings"
-                              || mode == "--layer0" || mode == "--layer1" || mode == "--layer1-serial");
+                              || mode == "--layer0" || mode == "--layer1" || mode == "--layer1-serial"
+                              || mode == "--layer2" || mode == "--layer2-serial");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -363,7 +378,8 @@ int main(int argc, char ** argv) {
     }
     if (!valid) {
         std::cerr << "usage: " << argv[0]
-                  << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | --layer1-serial]]\n";
+                  << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | "
+                     "--layer1-serial | --layer2 | --layer2-serial]]\n";
         return 2;
     }
 

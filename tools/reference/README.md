@@ -52,7 +52,9 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 ' < tools/reference/reference.cpp
 ```
 
-Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | --layer1-serial]]`.
+Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [MODE]]`.
+Modes: `--all-logits`, `--embeddings`, `--layer0`, `--layer1`,
+`--layer1-serial`, `--layer2`, `--layer2-serial`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -208,6 +210,18 @@ On the Debian CPU build the checker matched all 120 expert IDs. Across
 122,880 output values, the maximum absolute error was `7.77e-4` against the
 batched trace (`6.76e-5` RMS) and `8.95e-4` against the serial trace
 (`3.80e-5` RMS). Release and ASan/UBSan builds gave the same results.
+
+`--layer2` and `--layer2-serial` use the same 15-token prompt. Both capture
+`layer1_out` as input to the third block (`blk.2`), its mixed attention and
+FFN inputs, the DeltaNet output, the expert IDs and MoE output, and `layer2_out`.
+Generate both traces with the same CPU build:
+
+```sh
+for mode in layer2 layer2-serial; do
+    GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
+        > "$mode.tsv" 2> "$mode.log"
+done
+```
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
