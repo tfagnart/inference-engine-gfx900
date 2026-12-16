@@ -38,16 +38,18 @@ public:
     std::optional<float> metadata_float32(std::string_view key) const;
     std::optional<std::span<const std::uint64_t>> metadata_uint64_array(std::string_view key) const;
     std::optional<std::span<const std::int32_t>> metadata_int32_array(std::string_view key) const;
+    std::optional<std::span<const float>> metadata_float32_array(std::string_view key) const;
     std::optional<std::span<const std::uint8_t>> metadata_bool_array(std::string_view key) const;
 
 private:
     struct Mapping;
     using Metadata =
         std::variant<std::monostate, std::string_view, std::uint64_t, std::int32_t, float,
-                     std::vector<std::uint64_t>, std::vector<std::int32_t>, std::span<const std::uint8_t>>;
+                     std::vector<std::uint64_t>, std::vector<std::int32_t>, std::vector<float>,
+                     std::span<const std::uint8_t>>;
 
     template<typename Number>
-    std::optional<std::span<const Number>> metadata_integer_array(std::string_view key) const;
+    std::optional<std::span<const Number>> metadata_numeric_array(std::string_view key) const;
 
     std::unique_ptr<Mapping> mapping_;
     std::map<std::string_view, Metadata> metadata_;

@@ -61,7 +61,7 @@ void append_matrix(std::vector<std::byte>& bytes, std::string_view name, std::ui
 
 std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
                               std::uint64_t rows = 2, std::uint8_t recurrent = 1) {
-    auto bytes = gguf_header(7);
+    auto bytes = gguf_header(8);
     append_string(bytes, "general.architecture");
     append_uint(bytes, 8, 4);         // String
     append_string(bytes, "qwen4exp");
@@ -92,6 +92,13 @@ std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor
     append_uint(bytes, 2, 8);
     append_uint(bytes, recurrent, 1);
     append_uint(bytes, 0, 1);
+    append_string(bytes, "clip.vision.image_mean");
+    append_uint(bytes, 9, 4);         // ARRAY of FLOAT32
+    append_uint(bytes, 6, 4);
+    append_uint(bytes, 3, 8);
+    for (const float channel : {0.5f, 0.25f, -0.75f}) {
+        append_uint(bytes, std::bit_cast<std::uint32_t>(channel), 4);
+    }
 
     append_matrix(bytes, "per_layer_token_embd.weight", row_size, rows, 8, tensor_offset);
     bytes.resize((bytes.size() + 63) / 64 * 64);
@@ -260,6 +267,10 @@ int main() {
             check(recurrent && recurrent->size() == 2 && (*recurrent)[0] == 1 && (*recurrent)[1] == 0, "BOOL array");
             check(!file.metadata_bool_array("qwen4exp.attention.compress_ratios"), "boolean array type check");
             check(!file.metadata_int32_array("qwen4exp.attention.recurrent_layers"), "integer array type check");
+            const auto mean = file.metadata_float32_array("clip.vision.image_mean");
+            check(mean && mean->size() == 3 && (*mean)[0] == 0.5f && (*mean)[1] == 0.25f &&
+                  (*mean)[2] == -0.75f, "FLOAT32 array");
+            check(!file.metadata_float32_array("qwen4exp.attention.compress_ratios"), "float array type check");
             check(file.tensors().size() == 1, "tensor count");
             const auto& tensor = file.tensor("per_layer_token_embd.weight");
             check(tensor.type == 8 && tensor.shape == std::vector<std::uint64_t>{128, 2}, "tensor descriptor");

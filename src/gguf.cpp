@@ -8,7 +8,6 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 
 #include <fcntl.h>
@@ -85,12 +84,12 @@ void check_booleans(std::span<const std::byte> bytes) {
     }
 }
 
-template<typename Number>
-std::vector<Number> read_integer_array(Cursor& cursor, std::uint64_t count) {
+template<typename Number, typename Bits>
+std::vector<Number> read_numeric_array(Cursor& cursor, std::uint64_t count) {
     std::vector<Number> values;
     values.reserve(count);
     for (std::uint64_t i = 0; i < count; ++i) {
-        const auto bits = static_cast<std::make_unsigned_t<Number>>(cursor.number(sizeof(Number)));
+        const auto bits = static_cast<Bits>(cursor.number(sizeof(Bits)));
         values.push_back(std::bit_cast<Number>(bits));
     }
     return values;
@@ -120,9 +119,11 @@ void read_array(Cursor& cursor, auto& value) {
                 cursor.string();
             }
         } else if (type == ValueType::uint64 && !nested) {
-            value = read_integer_array<std::uint64_t>(cursor, count);
+            value = read_numeric_array<std::uint64_t, std::uint64_t>(cursor, count);
         } else if (type == ValueType::int32 && !nested) {
-            value = read_integer_array<std::int32_t>(cursor, count);
+            value = read_numeric_array<std::int32_t, std::uint32_t>(cursor, count);
+        } else if (type == ValueType::float32 && !nested) {
+            value = read_numeric_array<float, std::uint32_t>(cursor, count);
         } else {
             const auto bytes = cursor.take(count * width);
             if (type == ValueType::boolean) {
@@ -403,7 +404,7 @@ std::optional<float> GgufFile::metadata_float32(std::string_view key) const {
 }
 
 template<typename Number>
-std::optional<std::span<const Number>> GgufFile::metadata_integer_array(std::string_view key) const {
+std::optional<std::span<const Number>> GgufFile::metadata_numeric_array(std::string_view key) const {
     const auto it = metadata_.find(key);
     if (it != metadata_.end()) {
         if (const auto values = std::get_if<std::vector<Number>>(&it->second)) {
@@ -414,11 +415,15 @@ std::optional<std::span<const Number>> GgufFile::metadata_integer_array(std::str
 }
 
 std::optional<std::span<const std::uint64_t>> GgufFile::metadata_uint64_array(std::string_view key) const {
-    return metadata_integer_array<std::uint64_t>(key);
+    return metadata_numeric_array<std::uint64_t>(key);
 }
 
 std::optional<std::span<const std::int32_t>> GgufFile::metadata_int32_array(std::string_view key) const {
-    return metadata_integer_array<std::int32_t>(key);
+    return metadata_numeric_array<std::int32_t>(key);
+}
+
+std::optional<std::span<const float>> GgufFile::metadata_float32_array(std::string_view key) const {
+    return metadata_numeric_array<float>(key);
 }
 
 std::optional<std::span<const std::uint8_t>> GgufFile::metadata_bool_array(std::string_view key) const {
