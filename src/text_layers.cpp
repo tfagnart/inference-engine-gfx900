@@ -5,9 +5,10 @@
 namespace gfx900 {
 
 TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard)
-    : embedding_(weights), ngram_(weights, ngram_shard), first_(weights, 0), ple_(weights), second_(weights, 1) {}
+    : embedding_(weights), ngram_(weights, ngram_shard), first_(weights, 0), ple_(weights),
+      second_(weights, 1), third_(weights, 2) {}
 
-ResidualStreams TextLayers::step(std::uint32_t token) {
+ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_out) {
     std::array<float, model_width> values;
     embedding_.read(token, values);
     auto residual = initial_residual(values);
@@ -16,6 +17,10 @@ ResidualStreams TextLayers::step(std::uint32_t token) {
     first_.step(residual);
     ple_.step(values, residual);
     second_.step(residual);
+    if (layer1_out) {
+        *layer1_out = residual;
+    }
+    third_.step(residual);
 
     previous_[0] = previous_[1];
     previous_[1] = token;

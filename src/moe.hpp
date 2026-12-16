@@ -6,7 +6,7 @@ namespace gfx900 {
 
 using ExpertIds = std::array<std::size_t, 8>;
 
-// Eight routed experts plus one sigmoid-gated shared expert; layer must be 0 or 1.
+// Eight routed experts plus one sigmoid-gated shared expert; layer must be 0–2.
 class Moe {
 public:
     explicit Moe(const GgufFile& weights, std::size_t layer = 0);

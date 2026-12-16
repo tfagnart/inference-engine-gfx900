@@ -43,5 +43,8 @@ if(BUILD_TESTING)
 
         add_executable(gfx900-check-layer1 tests/reference_layer1.cpp)
         target_link_libraries(gfx900-check-layer1 PRIVATE gfx900-text)
+
+        add_executable(gfx900-check-layer2 tests/reference_layer2.cpp)
+        target_link_libraries(gfx900-check-layer2 PRIVATE gfx900-text)
     endif()
 endif()

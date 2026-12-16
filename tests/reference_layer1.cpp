@@ -133,12 +133,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Integrated layer 0 + PLE + layer 1 through TextLayers.
+        // Integrated layer 0 + PLE + layer 1 through TextLayers; step() now returns
+        // the blk.2 residual, so blk.1 arrives through the layer1_out pointer.
         {
             gfx900::TextLayers layers(weights, ngram_shard);
             for (std::size_t i = 0; i < prompt_size; ++i) {
-                const auto residual = layers.step(reference.tokens[i]);
-                compare(residual, reference.layer1_out, i, integrated_tolerance);
+                ResidualStreams captured;
+                layers.step(reference.tokens[i], &captured);
+                compare(captured, reference.layer1_out, i, integrated_tolerance);
             }
         }
 

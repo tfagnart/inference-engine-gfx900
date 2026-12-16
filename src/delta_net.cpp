@@ -7,13 +7,19 @@
 #include <algorithm>
 
 namespace gfx900 {
+namespace {
+
+constexpr std::array<std::uint32_t, 3> qkv_gate_types{12, 23, 12};
+constexpr std::array<std::uint32_t, 3> output_types{14, 13, 12};
+
+} // namespace
 
 DeltaNet::DeltaNet(const GgufFile& weights, std::size_t layer)
-    : qkv_gate_(require_tensor(weights, linear_block(layer) + "attn_qkv_gate.weight", layer == 0 ? 12 : 23,
+    : qkv_gate_(require_tensor(weights, linear_block(layer) + "attn_qkv_gate.weight", qkv_gate_types.at(layer),
                                {model_width, channels + value_width})),
       beta_alpha_(require_tensor(weights, linear_block(layer) + "ssm_beta_alpha.weight", 30,
                                  {model_width, value_heads * 2})),
-      output_(require_tensor(weights, linear_block(layer) + "ssm_out.weight", layer == 0 ? 14 : 13,
+      output_(require_tensor(weights, linear_block(layer) + "ssm_out.weight", output_types.at(layer),
                              {value_width, model_width})),
       epsilon_(weights.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(0.0f)),
       state_(value_heads * head_width * head_width) {
