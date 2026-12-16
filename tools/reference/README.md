@@ -471,6 +471,35 @@ at `layer_out-26`, `norm_b-27`, and the final rows, for both projectors.
 The three cases emit 9, 8, and 56 rows, for 149,504 output values per
 projector. The patch-only and first-block checks also pass.
 
+## Decoder IM-RoPE
+
+The verifier builds a one-thread ggml graph for RMS normalization,
+learned gain, and `ggml_rope_multi` in IM-RoPE mode. It uses the real
+`blk.3` gains at widths 128 and 256 without reading any expert weights.
+`model`, `project`, and `llama` use the paths from the first section:
+
+```sh
+test "$(git -C "$llama" rev-parse HEAD)" = ad4b0a3092d6ceec471ec6c973adbba817380351
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -ffp-contract=off \
+    -I"$project/src" -isystem "$llama/ggml/include" \
+    "$project/tools/reference/text_rope.cpp" "$project/src/gguf.cpp" \
+    -L"$llama/build/bin" -Wl,-rpath,"$llama/build/bin" -lggml-cpu -lggml-base \
+    -o "$project/build/gfx900-check-text-rope"
+"$project/build/gfx900-check-text-rope" "$model"
+```
+
+The input covers four text positions (including position 131,071 and
+resumption after an image) and all eight rows of a 2×4 merged image grid.
+It requires bit-exact equality between scalar and four-plane text calls,
+and `5e-6 + 2e-6 * abs(reference)` for all 9,216 ggml comparisons, including
+the normalized channels outside the first 64. Use the same sanitizer
+flags as for vision to check the engine and verifier under ASan/UBSan.
+
+On Debian, Release and ASan/UBSan pass with identical results: maximum
+error `2.38e-7` at both widths, RMS `2.35e-8` at width 128 and `2.00e-8`
+at width 256. All tested scalar positions match bit for bit. Strata stays
+active during this isolated check.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
