@@ -153,10 +153,10 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
 
     try {
         const auto count = item->width * cap.n_tokens;
+        constexpr std::string_view expert_prefix = "ffn_moe_topk-";
         if (item->width == 4) {
             capture_rows<float>(t, GGML_TYPE_F32, item->width, cap.n_tokens, item->values);
-        } else if (item->label == "ffn_experts" || item->label == "layer1_experts" ||
-                   item->label == "layer2_experts" || item->label == "layer3_experts") {
+        } else if (item->name.substr(0, expert_prefix.size()) == expert_prefix) {
             capture_rows<std::int32_t>(t, GGML_TYPE_I32, item->width, cap.n_tokens, item->values);
         } else {
             capture_tensor(t, GGML_TYPE_F32, count, item->values);
@@ -241,6 +241,7 @@ static const float * decode(llama_context * ctx, llama_batch_ext * batch,
 }
 
 static void run(const char * model_path, int steps, std::string_view mode) {
+    const bool unpacked = mode == "--trunk-unpacked-serial" || mode == "--head-unpacked-serial";
     ggml_backend_dev_t offload_devices[] = {nullptr};
     auto mp = llama_model_default_params();
     mp.devices = offload_devices;
@@ -248,6 +249,9 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.lazy_mode = LLAMA_LAZY_MODE_ON;
     mp.load_mtp = false;
+    if (unpacked) {
+        mp.use_extra_bufts = false;
+    }
     // The short-serial mode shrinks the indexer budget; declared here so it outlives the load.
     std::array<llama_model_kv_override, 2> kv_overrides{}; // terminated by an empty key
     if (mode == "--layer3-short-serial") {
@@ -265,12 +269,14 @@ static void run(const char * model_path, int steps, std::string_view mode) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    const bool serial = mode == "--layer1-serial" || mode == "--layer2-serial"
+    const bool trace_head = mode == "--head-serial" || mode == "--head-unpacked-serial";
+    const bool trace_trunk = mode == "--trunk-serial" || mode == "--trunk-unpacked-serial";
+    const bool serial = trace_head || trace_trunk || mode == "--layer1-serial" || mode == "--layer2-serial"
                      || mode == "--layer3-serial" || mode == "--layer3-short-serial";
     const bool trace_layer1 = mode == "--layer1" || mode == "--layer1-serial";
     const bool trace_layer2 = mode == "--layer2" || mode == "--layer2-serial";
     const bool trace_layer3 = mode == "--layer3-serial" || mode == "--layer3-short-serial";
-    const bool trace_layers = trace_layer1 || trace_layer2 || trace_layer3;
+    const bool trace_layers = trace_layer1 || trace_layer2 || trace_layer3 || trace_trunk;
     const std::string_view active_prompt = trace_layers ? layer1_prompt : prompt;
     const int n_prompt = -llama_tokenize(vocab, active_prompt.data(), active_prompt.size(), nullptr, 0, true, false);
     if (n_vocab <= 0 || n_prompt <= 0 || n_prompt + steps > context_size) {
@@ -288,8 +294,8 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     if (serial) {
         cp.n_ubatch = 1;
     }
-    if (trace_layer3) {
-        // A dense F32 indexer_sel-3 mask; flash attention would emit selection lists instead.
+    if (trace_layer3 || trace_trunk || trace_head) {
+        // Match the dense mask and FP16 KV dot path used by the CPU engine.
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
     cp.n_threads = cp.n_threads_batch = threads;
@@ -300,12 +306,36 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         capture.n_tokens = n_prompt;
         cp.cb_eval = embedding_cb_eval;
         cp.cb_eval_user_data = &capture;
-    } else if (mode == "--layer0" || trace_layers) {
+    } else if (mode == "--layer0" || trace_layers || trace_head) {
         layer.n_tokens = serial ? 1 : n_prompt;
         cp.cb_eval = layer_cb_eval;
         cp.cb_eval_user_data = &layer;
     }
-    if (trace_layer3) {
+    if (trace_head) {
+        layer.tensors = {
+            {"l_last-39", "head_residual", 8192, {}},
+            {"result_norm", "head_mixed", 2048, {}},
+        };
+    } else if (trace_trunk) {
+        layer.tensors = {
+            {"l_last-7", "layer7_out", 8192, {}},
+            {"hc_mixed-8", "layer8_attn_input", 2048, {}},
+            {"linear_attn_out-8", "layer8_attn_out", 2048, {}},
+            {"hc_mixed-8", "layer8_ffn_input", 2048, {}},
+            {"ffn_moe_topk-8", "layer8_experts", 8, {}},
+            {"ffn_out-8", "layer8_ffn_out", 2048, {}},
+            {"l_last-8", "layer8_out", 8192, {}},
+            {"l_last-38", "layer38_out", 8192, {}},
+            {"hc_mixed-39", "layer39_attn_input", 2048, {}},
+            {"attn_pregate-39", "layer39_attn_pregate", 4096, {}},
+            {"attn_gated-39", "layer39_attn_gated", 4096, {}},
+            {"attn_output-39", "layer39_attn_out", 2048, {}},
+            {"hc_mixed-39", "layer39_ffn_input", 2048, {}},
+            {"ffn_moe_topk-39", "layer39_experts", 8, {}},
+            {"ffn_out-39", "layer39_ffn_out", 2048, {}},
+            {"l_last-39", "layer39_out", 8192, {}},
+        };
+    } else if (trace_layer3) {
         // hc_mixed-3 runs twice per layer; list order maps the first occurrence to the attention input.
         layer.capture_mask = true;
         layer.tensors = {
@@ -361,6 +391,9 @@ static void run(const char * model_path, int steps, std::string_view mode) {
               << "prompt\t" << active_prompt << '\n'
               << "vocab_size\t" << n_vocab << '\n'
               << "steps_requested\t" << steps << '\n';
+    if (trace_head || trace_trunk) {
+        std::cout << "cpu_repack\t" << (unpacked ? "disabled" : "enabled") << '\n';
+    }
     if (trace_layer3) {
         // meta_val_str reads raw GGUF metadata, so report the per-mode constant instead.
         std::cout << "indexer_top_k\t" << (mode == "--layer3-short-serial" ? 8 : 2048) << '\n';
@@ -375,7 +408,9 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     if (serial) {
         for (int i = 0; i < n_prompt; ++i) {
             logits = decode(ctx.get(), batch.get(), &prompt_ids[i], 1, i);
-            write_layer(layer, i);
+            if (!trace_head || i + 1 == n_prompt) {
+                write_layer(layer, trace_head ? 0 : i);
+            }
             if (i + 1 < n_prompt) {
                 layer.selected.clear();
                 for (auto & tensor : layer.tensors) {
@@ -431,13 +466,22 @@ static void run(const char * model_path, int steps, std::string_view mode) {
                 const auto id = ids[rank];
                 std::cout << "top_logit\t" << id << '\t' << logits[id] << '\n';
             }
-            if (mode == "--all-logits") {
+            if (mode == "--all-logits" || trace_head) {
                 for (llama_token id = 0; id < n_vocab; ++id) {
                     std::cout << "logit\t" << id << '\t' << logits[id] << '\n';
                 }
             }
         }
         std::cout << "greedy\t" << step << '\t' << best << '\t' << logits[best] << '\n';
+        if (trace_head) {
+            float runner_up = -std::numeric_limits<float>::infinity();
+            for (llama_token id = 0; id < n_vocab; ++id) {
+                if (id != best) {
+                    runner_up = std::max(runner_up, logits[id]);
+                }
+            }
+            std::cout << "greedy_margin\t" << step << '\t' << logits[best] - runner_up << '\n';
+        }
         const bool eog = llama_vocab_is_eog(vocab, best);
         if (eog || step == steps) {
             std::cout << "stop\t" << (eog ? "eog" : "limit") << '\n';
@@ -456,7 +500,9 @@ int main(int argc, char ** argv) {
     bool valid = argc >= 2 && (argc <= 3 || mode == "--all-logits" || mode == "--embeddings"
                               || mode == "--layer0" || mode == "--layer1" || mode == "--layer1-serial"
                               || mode == "--layer2" || mode == "--layer2-serial"
-                              || mode == "--layer3-serial" || mode == "--layer3-short-serial");
+                              || mode == "--layer3-serial" || mode == "--layer3-short-serial"
+                              || mode == "--trunk-serial" || mode == "--head-serial"
+                              || mode == "--trunk-unpacked-serial" || mode == "--head-unpacked-serial");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -466,7 +512,9 @@ int main(int argc, char ** argv) {
     if (!valid) {
         std::cerr << "usage: " << argv[0]
                   << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | "
-                     "--layer1-serial | --layer2 | --layer2-serial | --layer3-serial | --layer3-short-serial]]\n";
+                      "--layer1-serial | --layer2 | --layer2-serial | --layer3-serial | "
+                      "--layer3-short-serial | --trunk-serial | --head-serial | "
+                      "--trunk-unpacked-serial | --head-unpacked-serial]]\n";
         return 2;
     }
 

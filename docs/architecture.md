@@ -110,6 +110,22 @@ au budget de test de 8. L’écart maximal est de `4,69 × 10⁻⁶` pour le blo
 complet alimenté par le résidu de référence, et de `3,80 × 10⁻³` pour la
 chaîne des quatre blocs repartant des identifiants du prompt.
 
+## Disposition du tronc texte ISTA
+
+Le shard principal annonce 41 blocs, dont un MTP. Le tronc a 30 blocs
+DeltaNet et 10 blocs sparse (indices `3, 7, …, 39`, compression de 4).
+La PLE n’intervient qu’avant l’attention du bloc 1. Les blocs gardent
+chacun leur état récurrent ou leurs caches KV et d’indexeur.
+
+| Tenseur | Formats rencontrés dans le tronc |
+| --- | --- |
+| DeltaNet QKV + porte | `Q4_K`, `Q5_K`, `IQ4_XS` |
+| Sortie DeltaNet | `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS` |
+| Requête sparse + porte | `Q4_K`, `Q5_K`, `IQ4_XS` |
+| Sortie sparse | `Q4_K`, `Q5_K`, `Q6_K` |
+| Expert routé, porte et montée | `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ1_M` |
+| Expert routé, descente | `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S` |
+
 ## Sources
 
 - [Format GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) et [identifiants de types ggml](https://github.com/ggml-org/llama.cpp/blob/ad4b0a3092d6ceec471ec6c973adbba817380351/ggml/include/ggml.h).

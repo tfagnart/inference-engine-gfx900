@@ -55,7 +55,8 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [MODE]]`.
 Modes: `--all-logits`, `--embeddings`, `--layer0`, `--layer1`,
 `--layer1-serial`, `--layer2`, `--layer2-serial`, `--layer3-serial`,
-`--layer3-short-serial`.
+`--layer3-short-serial`, `--trunk-serial`, `--head-serial`,
+`--trunk-unpacked-serial`, `--head-unpacked-serial`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -290,7 +291,61 @@ positions unchanged, but changes four ordered expert IDs at budget
 2,048 and six at budget 8. In both traces the maximum output error is
 at token index 3, before the first pool exclusion. The short serial
 fixtures use `4.1e-3` max and `2.5e-4` RMS limits for the chain. Exclusion
-at the native budget on a longer sequence remains untested.
+at the native budget is covered separately below.
+
+`--trunk-serial` captures 15 tokens with FP16 caches and Flash Attention
+disabled. The comparison checks the residual after `blk.7` and `blk.39`
+from prompt IDs, plus `blk.8` and `blk.39` on captured inputs and residuals.
+The same check exercises the last sparse indexer beyond the native
+budget by repeating captured input rows through token 2,053. This last
+case checks pool exclusion and the tail; it does not use a long
+`llama.cpp` trace.
+
+The `--trunk-unpacked-serial` and `--head-unpacked-serial` variants set
+`llama_model_params.use_extra_bufts = false`. They keep the same GGUF,
+prompt and cache settings while disabling the x86 CPU weight repacking
+that the standalone engine does not use. The TSV marks the selected
+configuration in `cpu_repack`.
+
+On Debian, these two `llama.cpp` paths differ by `1.90` max / `0.210`
+RMS at `blk.39` on the 15-token prompt. On the five-token prompt they
+differ by `0.951` max / `0.172` RMS across the first-step logits, but
+produce the same 32 greedy token IDs. These comparisons use identical
+weights and show the effect of changing the CPU projection kernels.
+
+```sh
+cmake --build "$project/build" --target gfx900-check-trunk
+GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 --trunk-unpacked-serial \
+    > trunk-serial.tsv 2> trunk-serial.log
+ngram="${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
+"$project/build/gfx900-check-trunk" "$model" "$ngram" trunk-serial.tsv
+```
+
+Against the unpacked oracle, both sampled blocks pass the strict
+isolated limits (`5e-6` absolute + `2e-6` relative). The 240 ordered
+expert IDs match across `blk.8` and `blk.39`; hyper-connection replay
+with captured outputs is exact in both blocks. The `blk.39` Q4_K
+projection replay is exact, and its complete isolated residual differs
+by at most `3.81e-6` after using the pinned softmax and FP16 × FP32 dot.
+
+| Chained residual | Max error | RMS error | Fixture limits (max / RMS) |
+| --- | ---: | ---: | ---: |
+| `blk.7` | `0.03651` | `0.002133` | `0.04` / `0.0025` |
+| `blk.39` | `2.3612` | `0.22236` | `2.5` / `0.24` |
+
+These are residual checks on one prompt. Quantization can amplify small
+arithmetic differences over many blocks; the residual result alone
+does not validate the engine's logits or token choices.
+
+For the output head, `--head-serial` uses the five-token prompt with the
+same serial CPU attention path. It records the last prompt residual,
+the final hyper-connection output, all first-step logits, and the greedy
+token and top-two margin at each requested step:
+
+```sh
+GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 32 --head-serial \
+    > head-serial.tsv 2> head-serial.log
+```
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

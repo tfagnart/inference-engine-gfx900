@@ -26,7 +26,8 @@ nécessaires et garde son propre chemin d’exécution.
 | Embeddings, PLE et deux premières couches | Traces ISTA sur les entrées, la convolution et la sortie des deux couches. Validé au commit `138e952`. |
 | Troisième couche DeltaNet (`blk.2`) | Composants isolés et sortie des trois couches validés sur les traces batch et série, avec des seuils propres à chaque mode. |
 | Première attention Qwen Sparse (`blk.3`) | Composants isolés, bloc complet et chaîne des quatre couches validés sur les traces série au budget ISTA et au budget réduit. |
-| Tronc texte complet | Valider les formats GGUF par rôle sur les 40 couches et la sélection au-delà du budget ISTA. Comparer les logits du premier token, puis plusieurs pas de génération gloutonne. |
+| Tronc texte CPU | 40 couches hors MTP, formats GGUF vérifiés par rôle, résidus comparés en isolation puis enchaînés, et exclusion au budget natif vérifiée sur l’indexeur. |
+| Logits et décodage CPU | Comparer les 248 320 premiers logits, puis les identifiants générés en glouton sur plusieurs pas. |
 | Entrée image | Vérifier le projecteur Q8_0 face au BF16 sur des cas OCR. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
