@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include <fcntl.h>
@@ -84,13 +85,23 @@ void check_booleans(std::span<const std::byte> bytes) {
     }
 }
 
-// Skips and validates arrays; flat UINT64 arrays are decoded, others stay skipped.
-std::optional<std::vector<std::uint64_t>> read_array(Cursor& cursor) {
+template<typename Number>
+std::vector<Number> read_integer_array(Cursor& cursor, std::uint64_t count) {
+    std::vector<Number> values;
+    values.reserve(count);
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const auto bits = static_cast<std::make_unsigned_t<Number>>(cursor.number(sizeof(Number)));
+        values.push_back(std::bit_cast<Number>(bits));
+    }
+    return values;
+}
+
+// Expose the flat array types the engine reads; validate skipped arrays too.
+void read_array(Cursor& cursor, auto& value) {
     // At every nesting level, a pending array starts with the same type/count header.
     constexpr std::size_t array_header_size = 12;
     std::uint64_t pending_arrays = 1;
     bool nested = false;
-    std::optional<std::vector<std::uint64_t>> uint64_values;
     while (pending_arrays != 0) {
         --pending_arrays;
         const auto type = static_cast<ValueType>(cursor.number(4));
@@ -109,20 +120,19 @@ std::optional<std::vector<std::uint64_t>> read_array(Cursor& cursor) {
                 cursor.string();
             }
         } else if (type == ValueType::uint64 && !nested) {
-            // Flat UINT64 array: little endian decode through Cursor, no unaligned pointer cast.
-            uint64_values.emplace();
-            uint64_values->reserve(count);
-            for (std::uint64_t i = 0; i < count; ++i) {
-                uint64_values->push_back(cursor.number(width));
-            }
+            value = read_integer_array<std::uint64_t>(cursor, count);
+        } else if (type == ValueType::int32 && !nested) {
+            value = read_integer_array<std::int32_t>(cursor, count);
         } else {
             const auto bytes = cursor.take(count * width);
             if (type == ValueType::boolean) {
                 check_booleans(bytes);
+                if (!nested) {
+                    value = std::span{reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()};
+                }
             }
         }
     }
-    return uint64_values;
 }
 
 bool valid_key(std::string_view key) {
@@ -268,13 +278,9 @@ GgufFile::GgufFile(const std::filesystem::path& path) : mapping_(std::make_uniqu
         case ValueType::string:
             it->second = cursor.string();
             break;
-        case ValueType::array: {
-            auto values = read_array(cursor);
-            if (values) {
-                it->second = std::move(*values);
-            }
+        case ValueType::array:
+            read_array(cursor, it->second);
             break;
-        }
         case ValueType::boolean:
             check_booleans(cursor.take(width));
             break;
@@ -396,11 +402,30 @@ std::optional<float> GgufFile::metadata_float32(std::string_view key) const {
     return std::nullopt;
 }
 
-std::optional<std::span<const std::uint64_t>> GgufFile::metadata_uint64_array(std::string_view key) const {
+template<typename Number>
+std::optional<std::span<const Number>> GgufFile::metadata_integer_array(std::string_view key) const {
     const auto it = metadata_.find(key);
     if (it != metadata_.end()) {
-        if (const auto values = std::get_if<std::vector<std::uint64_t>>(&it->second)) {
-            return std::span<const std::uint64_t>{*values};
+        if (const auto values = std::get_if<std::vector<Number>>(&it->second)) {
+            return std::span<const Number>{*values};
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::span<const std::uint64_t>> GgufFile::metadata_uint64_array(std::string_view key) const {
+    return metadata_integer_array<std::uint64_t>(key);
+}
+
+std::optional<std::span<const std::int32_t>> GgufFile::metadata_int32_array(std::string_view key) const {
+    return metadata_integer_array<std::int32_t>(key);
+}
+
+std::optional<std::span<const std::uint8_t>> GgufFile::metadata_bool_array(std::string_view key) const {
+    const auto it = metadata_.find(key);
+    if (it != metadata_.end()) {
+        if (const auto values = std::get_if<std::span<const std::uint8_t>>(&it->second)) {
+            return *values;
         }
     }
     return std::nullopt;

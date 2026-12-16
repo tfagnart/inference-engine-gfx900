@@ -60,8 +60,8 @@ void append_matrix(std::vector<std::byte>& bytes, std::string_view name, std::ui
 }
 
 std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
-                              std::uint64_t rows = 2) {
-    auto bytes = gguf_header(5);
+                              std::uint64_t rows = 2, std::uint8_t recurrent = 1) {
+    auto bytes = gguf_header(7);
     append_string(bytes, "general.architecture");
     append_uint(bytes, 8, 4);         // String
     append_string(bytes, "qwen4exp");
@@ -80,6 +80,18 @@ std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor
     append_string(bytes, "qwen4exp.attention.layer_norm_rms_epsilon");
     append_uint(bytes, 6, 4);         // FLOAT32
     append_uint(bytes, std::bit_cast<std::uint32_t>(1e-6f), 4);
+    append_string(bytes, "qwen4exp.attention.compress_ratios");
+    append_uint(bytes, 9, 4);         // ARRAY of INT32
+    append_uint(bytes, 5, 4);
+    append_uint(bytes, 2, 8);
+    append_uint(bytes, UINT32_MAX, 4);
+    append_uint(bytes, 4, 4);
+    append_string(bytes, "qwen4exp.attention.recurrent_layers");
+    append_uint(bytes, 9, 4);         // ARRAY of BOOL
+    append_uint(bytes, 7, 4);
+    append_uint(bytes, 2, 8);
+    append_uint(bytes, recurrent, 1);
+    append_uint(bytes, 0, 1);
 
     append_matrix(bytes, "per_layer_token_embd.weight", row_size, rows, 8, tensor_offset);
     bytes.resize((bytes.size() + 63) / 64 * 64);
@@ -242,6 +254,12 @@ int main() {
             check(!file.metadata_unsigned("split.tensors.count"), "integer type check");
             check(!file.metadata_string("tokenizer.ggml.tokens"), "string type check");
             check(!file.metadata_unsigned("missing"), "absent key");
+            const auto ratios = file.metadata_int32_array("qwen4exp.attention.compress_ratios");
+            check(ratios && ratios->size() == 2 && (*ratios)[0] == -1 && (*ratios)[1] == 4, "INT32 array");
+            const auto recurrent = file.metadata_bool_array("qwen4exp.attention.recurrent_layers");
+            check(recurrent && recurrent->size() == 2 && (*recurrent)[0] == 1 && (*recurrent)[1] == 0, "BOOL array");
+            check(!file.metadata_bool_array("qwen4exp.attention.compress_ratios"), "boolean array type check");
+            check(!file.metadata_int32_array("qwen4exp.attention.recurrent_layers"), "integer array type check");
             check(file.tensors().size() == 1, "tensor count");
             const auto& tensor = file.tensor("per_layer_token_embd.weight");
             check(tensor.type == 8 && tensor.shape == std::vector<std::uint64_t>{128, 2}, "tensor descriptor");
@@ -255,6 +273,7 @@ int main() {
         expect_rejected(fixture, sample(128, 1), "accepted unaligned tensor offset");
         expect_rejected(fixture, sample(128, UINT64_MAX - 63), "accepted out-of-range tensor offset");
         expect_rejected(fixture, sample(128, 0, UINT64_MAX), "accepted overflowing tensor size");
+        expect_rejected(fixture, sample(128, 0, 2, 2), "accepted invalid boolean array element");
         auto gap = sample(128, 64);
         gap.resize(gap.size() + 64);
         expect_rejected(fixture, gap, "accepted gap before the first tensor");
