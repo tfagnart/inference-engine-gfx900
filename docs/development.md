@@ -37,7 +37,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Insertion image | Depuis les pixels, vecteurs projetés et indices PLE exacts, résidu `blk.3` et logits comparés au prompt mixte de référence ; même premier ID glouton sur les deux projecteurs. |
 | Tokenizer Qwen4 | 4 570 identifiants exacts contre le tokenizer `llama.cpp` épinglé, avec aller-retour octet par octet pour le texte littéral. |
 | OCR Q8_0 et BF16 | Les deux projecteurs transcrivent exactement les 108 caractères de trois images synthétiques ; le contrôle Q8_0 sous ASan/UBSan reproduit la sortie Release. |
-| Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
+| Exécution Vega | [Mesures HIP, Vulkan et Strata](../tools/reference/VEGA.md) relevées ; l’écart isolé sur IQ3_XXS impose de valider un noyau HIP qui conserve Q8_K avant l’intégration. |
 
 ## Contrôles pour `blk.3`
 
