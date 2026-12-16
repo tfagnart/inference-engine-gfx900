@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -46,6 +47,9 @@ struct layer_tensor {
 struct layer_capture {
     std::exception_ptr error;
     int n_tokens = 0;
+    bool capture_mask = false;
+    std::vector<float> selected;
+    std::vector<float> projection_input;
     std::vector<layer_tensor> tensors{
         {"hc_init", "hc_init", 8192, {}},
         {"hc_mixed-0", "hc_attn_input", 2048, {}},
@@ -113,6 +117,8 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
     auto & cap = *static_cast<layer_capture *>(user_data);
     // Attention and FFN re-use the graph names; they run in that order.
     // The PLE residual ADD is unnamed, so match it by structure instead.
+    // The QSA mask grows with n_kv, so it is captured outside the fixed-width list.
+    const bool mask = cap.capture_mask && cap.selected.empty() && std::string_view(t->name) == "indexer_sel-3";
     const auto item = std::find_if(cap.tensors.begin(), cap.tensors.end(), [t](const auto & item) {
         if (!item.values.empty()) {
             return false;
@@ -127,9 +133,21 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
             && t->src[1]->src[1] && std::string_view(t->src[1]->src[1]->name) == "ple_conv_out-1";
     });
     if (ask) {
-        return !cap.error && item != cap.tensors.end();
+        return !cap.error && (item != cap.tensors.end() || mask);
     }
     if (item == cap.tensors.end()) {
+        if (mask) {
+            try {
+                if (cap.n_tokens != 1 || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+                    ggml_nelements(t) != t->ne[0] || t->ne[0] <= 0) {
+                    throw std::runtime_error("unexpected QSA mask layout");
+                }
+                cap.selected.resize(t->ne[0]);
+                ggml_backend_tensor_get(t, cap.selected.data(), 0, t->ne[0] * sizeof(float));
+            } catch (...) {
+                cap.error = std::current_exception();
+            }
+        }
         return true;
     }
 
@@ -138,10 +156,16 @@ static bool layer_cb_eval(ggml_tensor * t, bool ask, void * user_data) noexcept 
         if (item->width == 4) {
             capture_rows<float>(t, GGML_TYPE_F32, item->width, cap.n_tokens, item->values);
         } else if (item->label == "ffn_experts" || item->label == "layer1_experts" ||
-                   item->label == "layer2_experts") {
+                   item->label == "layer2_experts" || item->label == "layer3_experts") {
             capture_rows<std::int32_t>(t, GGML_TYPE_I32, item->width, cap.n_tokens, item->values);
         } else {
             capture_tensor(t, GGML_TYPE_F32, count, item->values);
+        }
+        if (item->label == "layer2_attn_out") {
+            if (t->op != GGML_OP_MUL_MAT || !t->src[1]) {
+                throw std::runtime_error("layer2 attention output is not a matrix projection");
+            }
+            capture_tensor(t->src[1], GGML_TYPE_F32, 4096 * cap.n_tokens, cap.projection_input);
         }
     } catch (...) {
         cap.error = std::current_exception();
@@ -159,6 +183,33 @@ static void write_layer(const layer_capture & layer, std::size_t token_offset) {
         }
         for (std::size_t i = 0; i < tensor.values.size(); ++i) {
             std::cout << tensor.label << '\t' << token_offset * tensor.width + i << '\t' << tensor.values[i] << '\n';
+        }
+    }
+    for (std::size_t i = 0; i < layer.projection_input.size(); ++i) {
+        std::cout << "layer2_projection_input\t" << token_offset * 4096 + i
+                  << '\t' << layer.projection_input[i] << '\n';
+    }
+    // Only layer3 modes fill this; -inf positions are omitted, ascending.
+    if (layer.capture_mask) {
+        if (layer.selected.empty()) {
+            throw std::runtime_error("missing layer3 QSA selection mask");
+        }
+        std::cout << "layer3_selected\t" << token_offset;
+        bool any = false;
+        for (std::size_t i = 0; i < layer.selected.size(); ++i) {
+            if (layer.selected[i] == 0.0f) {
+                if (i > token_offset) {
+                    throw std::runtime_error("non-causal layer3 QSA selection");
+                }
+                std::cout << '\t' << i;
+                any = true;
+            } else if (layer.selected[i] != -std::numeric_limits<float>::infinity()) {
+                throw std::runtime_error("invalid layer3 QSA mask value");
+            }
+        }
+        std::cout << '\n';
+        if (!any) {
+            throw std::runtime_error("empty layer3 QSA selection mask");
         }
     }
 }
@@ -197,6 +248,15 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.lazy_mode = LLAMA_LAZY_MODE_ON;
     mp.load_mtp = false;
+    // The short-serial mode shrinks the indexer budget; declared here so it outlives the load.
+    std::array<llama_model_kv_override, 2> kv_overrides{}; // terminated by an empty key
+    if (mode == "--layer3-short-serial") {
+        static constexpr char top_k_key[] = "qwen4exp.attention.indexer.top_k";
+        std::memcpy(kv_overrides[0].key, top_k_key, sizeof(top_k_key));
+        kv_overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+        kv_overrides[0].val_i64 = 8;
+        mp.kv_overrides = kv_overrides.data();
+    }
     const std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(model_path, mp), llama_model_free);
     if (!model) {
@@ -205,10 +265,12 @@ static void run(const char * model_path, int steps, std::string_view mode) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    const bool serial = mode == "--layer1-serial" || mode == "--layer2-serial";
+    const bool serial = mode == "--layer1-serial" || mode == "--layer2-serial"
+                     || mode == "--layer3-serial" || mode == "--layer3-short-serial";
     const bool trace_layer1 = mode == "--layer1" || mode == "--layer1-serial";
     const bool trace_layer2 = mode == "--layer2" || mode == "--layer2-serial";
-    const bool trace_layers = trace_layer1 || trace_layer2;
+    const bool trace_layer3 = mode == "--layer3-serial" || mode == "--layer3-short-serial";
+    const bool trace_layers = trace_layer1 || trace_layer2 || trace_layer3;
     const std::string_view active_prompt = trace_layers ? layer1_prompt : prompt;
     const int n_prompt = -llama_tokenize(vocab, active_prompt.data(), active_prompt.size(), nullptr, 0, true, false);
     if (n_vocab <= 0 || n_prompt <= 0 || n_prompt + steps > context_size) {
@@ -226,6 +288,10 @@ static void run(const char * model_path, int steps, std::string_view mode) {
     if (serial) {
         cp.n_ubatch = 1;
     }
+    if (trace_layer3) {
+        // A dense F32 indexer_sel-3 mask; flash attention would emit selection lists instead.
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
     cp.n_threads = cp.n_threads_batch = threads;
     cp.offload_kqv = cp.op_offload = false;
     embedding_capture capture;
@@ -239,7 +305,22 @@ static void run(const char * model_path, int steps, std::string_view mode) {
         cp.cb_eval = layer_cb_eval;
         cp.cb_eval_user_data = &layer;
     }
-    if (trace_layer2) {
+    if (trace_layer3) {
+        // hc_mixed-3 runs twice per layer; list order maps the first occurrence to the attention input.
+        layer.capture_mask = true;
+        layer.tensors = {
+            {"l_last-2", "layer2_out", 8192, {}},
+            {"hc_mixed-3", "layer3_attn_input", 2048, {}},
+            {"indexer_q-3", "layer3_index_q", 512, {}},
+            {"indexer_k_raw-3", "layer3_index_k_raw", 128, {}},
+            {"attn_pregate-3", "layer3_attn_pregate", 4096, {}},
+            {"attn_output-3", "layer3_attn_out", 2048, {}},
+            {"hc_mixed-3", "layer3_ffn_input", 2048, {}},
+            {"ffn_moe_topk-3", "layer3_experts", 8, {}},
+            {"ffn_out-3", "layer3_ffn_out", 2048, {}},
+            {"l_last-3", "layer3_out", 8192, {}},
+        };
+    } else if (trace_layer2) {
         // hc_mixed-2 runs twice per layer: once for attention, once for the FFN.
         layer.tensors = {
             {"l_last-1", "layer1_out", 8192, {}},
@@ -279,8 +360,12 @@ static void run(const char * model_path, int steps, std::string_view mode) {
               << "llama_revision\t" << LLAMA_REFERENCE_REVISION << '\n'
               << "prompt\t" << active_prompt << '\n'
               << "vocab_size\t" << n_vocab << '\n'
-              << "steps_requested\t" << steps << '\n'
-              << "prompt_ids";
+              << "steps_requested\t" << steps << '\n';
+    if (trace_layer3) {
+        // meta_val_str reads raw GGUF metadata, so report the per-mode constant instead.
+        std::cout << "indexer_top_k\t" << (mode == "--layer3-short-serial" ? 8 : 2048) << '\n';
+    }
+    std::cout << "prompt_ids";
     for (const auto id : prompt_ids) {
         std::cout << '\t' << id;
     }
@@ -292,6 +377,7 @@ static void run(const char * model_path, int steps, std::string_view mode) {
             logits = decode(ctx.get(), batch.get(), &prompt_ids[i], 1, i);
             write_layer(layer, i);
             if (i + 1 < n_prompt) {
+                layer.selected.clear();
                 for (auto & tensor : layer.tensors) {
                     tensor.values.clear();
                 }
@@ -369,7 +455,8 @@ int main(int argc, char ** argv) {
     const std::string_view mode = argc == 4 ? argv[3] : "";
     bool valid = argc >= 2 && (argc <= 3 || mode == "--all-logits" || mode == "--embeddings"
                               || mode == "--layer0" || mode == "--layer1" || mode == "--layer1-serial"
-                              || mode == "--layer2" || mode == "--layer2-serial");
+                              || mode == "--layer2" || mode == "--layer2-serial"
+                              || mode == "--layer3-serial" || mode == "--layer3-short-serial");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -379,7 +466,7 @@ int main(int argc, char ** argv) {
     if (!valid) {
         std::cerr << "usage: " << argv[0]
                   << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | "
-                     "--layer1-serial | --layer2 | --layer2-serial]]\n";
+                     "--layer1-serial | --layer2 | --layer2-serial | --layer3-serial | --layer3-short-serial]]\n";
         return 2;
     }
 
