@@ -18,7 +18,8 @@ target_compile_options(gfx900-embeddings PRIVATE -mf16c)
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 if(GFX900_LLAMA_CPP)
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
-        src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp)
+        src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp
+        src/sparse_layer.cpp)
     target_include_directories(gfx900-text PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE

@@ -17,6 +17,10 @@ inline std::string linear_block(std::size_t layer) {
     return "blk." + std::to_string(layer) + ".";
 }
 
+inline std::string moe_block(std::size_t layer) {
+    return layer == 3 ? "blk.3." : linear_block(layer);
+}
+
 inline const GgufTensor& require_tensor(const GgufFile& weights, std::string_view name, std::uint32_t type,
                                         std::initializer_list<std::uint64_t> shape) {
     const auto& tensor = weights.tensor(name);

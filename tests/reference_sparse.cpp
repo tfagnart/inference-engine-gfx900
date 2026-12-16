@@ -1,15 +1,21 @@
+#include "moe.hpp"
 #include "reference_tensor.hpp"
 #include "reference_tsv.hpp"
 #include "sparse_attention.hpp"
 #include "sparse_indexer.hpp"
+#include "sparse_layer.hpp"
+#include "text_layers.hpp"
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <span>
 
 namespace {
 
 using gfx900::model_width;
+using gfx900::ResidualStreams;
 using gfx900::SparseAttention;
 using reference_tsv::Trace;
 using reference_tsv::append_value;
@@ -17,12 +23,24 @@ using reference_tsv::compare;
 using reference_tsv::field;
 using reference_tsv::number;
 
+constexpr std::size_t residual_width = model_width * gfx900::residual_count;
+constexpr reference_tsv::Tolerance tolerance{5e-6, 2e-6};
+// The serial four-block fixture includes rounding at the earlier quantized projections.
+constexpr reference_tsv::Tolerance chained_tolerance{4.1e-3, 0.0};
+constexpr double chained_rms_limit = 2.5e-4;
+
 struct Reference {
     std::size_t budget = 0;
+    std::vector<std::uint32_t> tokens;
     std::vector<std::vector<std::size_t>> selected;
+    Trace<float> incoming{"layer2_out", residual_width, {}};
     Trace<float> input{"layer3_attn_input", model_width, {}};
     Trace<float> pre_gate{"layer3_attn_pregate", SparseAttention::query_width, {}};
     Trace<float> output{"layer3_attn_out", model_width, {}};
+    Trace<float> ffn_input{"layer3_ffn_input", model_width, {}};
+    Trace<float> ffn_output{"layer3_ffn_out", model_width, {}};
+    Trace<std::size_t> experts{"layer3_experts", gfx900::ExpertIds{}.size(), {}};
+    Trace<float> residual{"layer3_out", residual_width, {}};
 };
 
 Reference load_reference(const char* path) {
@@ -31,11 +49,19 @@ Reference load_reference(const char* path) {
         throw std::runtime_error("cannot open sparse reference: " + std::string(path));
     }
     Reference reference;
-    const std::array tensors{&reference.input, &reference.pre_gate, &reference.output};
+    const std::array tensors{&reference.incoming, &reference.input, &reference.pre_gate, &reference.output,
+                             &reference.ffn_input, &reference.ffn_output, &reference.residual};
     for (std::string storage; std::getline(input, storage);) {
         std::string_view row(storage);
         const auto key = field(row);
-        if (key == "indexer_top_k") {
+        if (key == "prompt_ids") {
+            if (!reference.tokens.empty() || row.empty() || row.back() == '\t') {
+                throw std::runtime_error("invalid prompt_ids row");
+            }
+            while (!row.empty()) {
+                reference.tokens.push_back(number<std::uint32_t>(field(row)));
+            }
+        } else if (key == "indexer_top_k") {
             if (reference.budget != 0) {
                 throw std::runtime_error("duplicate indexer budget");
             }
@@ -53,6 +79,8 @@ Reference load_reference(const char* path) {
                 }
                 selection.push_back(selected);
             }
+        } else if (key == reference.experts.name) {
+            append_value(reference.experts.values, row);
         } else {
             const auto found = std::ranges::find(tensors, key, &Trace<float>::name);
             if (found != tensors.end()) {
@@ -60,7 +88,8 @@ Reference load_reference(const char* path) {
             }
         }
     }
-    if (input.bad() || !input.eof() || reference.selected.size() < 15 ||
+    if (input.bad() || !input.eof() || reference.tokens.size() < 15 ||
+        reference.selected.size() != reference.tokens.size() ||
         (reference.budget != 8 && reference.budget != 2048)) {
         throw std::runtime_error("incomplete sparse trace or invalid budget");
     }
@@ -74,28 +103,101 @@ Reference load_reference(const char* path) {
     for (const auto* trace : tensors) {
         trace->check_size(reference.selected.size());
     }
+    reference.experts.check_size(reference.selected.size());
+    if (!std::ranges::all_of(reference.experts.values, [](std::size_t id) { return id < 256; })) {
+        throw std::runtime_error("layer3_experts: expert ID out of range");
+    }
     return reference;
+}
+
+template<std::size_t Width>
+std::span<const float, Width> token_input(const Trace<float>& trace, std::size_t token) {
+    return std::span<const float, Width>(trace.values.data() + token * Width, Width);
+}
+
+bool check_moe_and_connections(const gfx900::GgufFile& weights, Reference& reference) {
+    const gfx900::Moe moe(weights, 3);
+    const gfx900::HyperConnection attn(weights, "blk.3.hc_attn"), ffn(weights, "blk.3.hc_ffn");
+    auto replay = reference.residual;
+    replay.name = "layer3_out (captured attention and MoE)";
+    std::array<float, model_width> output;
+    for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
+        const auto ids = moe.step(token_input<model_width>(reference.ffn_input, i), output);
+        compare(ids, reference.experts, i);
+        compare(output, reference.ffn_output, i, tolerance);
+
+        ResidualStreams residual;
+        std::ranges::copy(token_input<residual_width>(reference.incoming, i), residual.begin());
+        const auto attn_mix = attn.mix(residual);
+        compare(attn_mix.input, reference.input, i, tolerance);
+        gfx900::HyperConnection::combine(residual, token_input<model_width>(reference.output, i),
+                                         attn_mix.inject_logits);
+        const auto ffn_mix = ffn.mix(residual);
+        compare(ffn_mix.input, reference.ffn_input, i, tolerance);
+        gfx900::HyperConnection::combine(residual, token_input<model_width>(reference.ffn_output, i),
+                                         ffn_mix.inject_logits);
+        compare(residual, replay, i, tolerance);
+    }
+    reference.input.report();
+    reference.ffn_input.report();
+    reference.experts.report();
+    reference.ffn_output.report();
+    replay.report();
+    return reference.input.matched && reference.ffn_input.matched && reference.experts.matched &&
+           reference.ffn_output.matched && replay.matched;
+}
+
+bool check_block(const gfx900::GgufFile& weights, const char* ngram_path,
+                 std::size_t budget_override, Reference& reference) {
+    auto isolated = reference.residual;
+    isolated.name = "layer3_out (isolated block)";
+    {
+        gfx900::SparseLayer block(weights, budget_override);
+        for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
+            ResidualStreams residual;
+            std::ranges::copy(token_input<residual_width>(reference.incoming, i), residual.begin());
+            block.step(residual);
+            compare(residual, isolated, i, tolerance);
+        }
+    }
+    isolated.report();
+    std::cout << isolated.name << ": RMS error " << isolated.rms_error() << '\n';
+    if (!ngram_path) {
+        return isolated.matched;
+    }
+
+    const gfx900::GgufFile ngram(ngram_path);
+    gfx900::TextLayers layers(weights, ngram, budget_override);
+    for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
+        compare(layers.step(reference.tokens[i]), reference.residual, i, chained_tolerance);
+    }
+    reference.residual.report();
+    const double rms = reference.residual.rms_error();
+    std::cout << reference.residual.name << ": RMS error " << rms << '\n';
+    if (rms > chained_rms_limit) {
+        std::cerr << reference.residual.name << ": exceeds RMS limit " << chained_rms_limit << '\n';
+    }
+    return isolated.matched && reference.residual.matched && rms <= chained_rms_limit;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " FIRST_SHARD.gguf LAYER3.tsv\n";
+    if (argc != 3 && argc != 4) {
+        std::cerr << "Usage: " << argv[0] << " FIRST_SHARD.gguf LAYER3.tsv [NGRAM_SHARD.gguf]\n";
         return EXIT_FAILURE;
     }
     try {
         auto reference = load_reference(argv[2]);
         const gfx900::GgufFile weights(argv[1]);
-        gfx900::SparseIndexer indexer(weights, reference.budget == 2048 ? 0 : reference.budget);
+        const auto budget_override = reference.budget == 2048 ? 0 : reference.budget;
+        gfx900::SparseIndexer indexer(weights, budget_override);
         gfx900::SparseAttention attention(weights);
         std::array<float, model_width> output;
         std::array<float, SparseAttention::query_width> pre_gate;
         bool positions_match = true;
-        constexpr reference_tsv::Tolerance tolerance{5e-6, 2e-6};
         for (std::size_t i = 0; i < reference.selected.size(); ++i) {
-            const auto in = std::span<const float, model_width>(reference.input.values.data() + i * model_width,
-                                                                model_width);
+            const auto in = token_input<model_width>(reference.input, i);
             const auto positions = indexer.step(in);
             if (positions_match && !std::ranges::equal(positions, reference.selected[i])) {
                 std::cerr << "layer3_selected: position mismatch at token " << i << '\n';
@@ -110,7 +212,11 @@ int main(int argc, char** argv) {
                   << " over " << reference.selected.size() << " tokens (budget " << reference.budget << ")\n";
         reference.pre_gate.report();
         reference.output.report();
-        return positions_match && reference.pre_gate.matched && reference.output.matched ? EXIT_SUCCESS : EXIT_FAILURE;
+        const bool block_components_match = check_moe_and_connections(weights, reference);
+        const bool block_matches = check_block(weights, argc == 4 ? argv[3] : nullptr, budget_override, reference);
+        return positions_match && reference.pre_gate.matched && reference.output.matched &&
+                       block_components_match && block_matches
+                   ? EXIT_SUCCESS : EXIT_FAILURE;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

@@ -8,6 +8,11 @@ TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard)
     : embedding_(weights), ngram_(weights, ngram_shard), first_(weights, 0), ple_(weights),
       second_(weights, 1), third_(weights, 2) {}
 
+TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std::size_t top_k_override)
+    : TextLayers(weights, ngram_shard) {
+    fourth_.emplace(weights, top_k_override);
+}
+
 ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_out) {
     std::array<float, model_width> values;
     embedding_.read(token, values);
@@ -21,6 +26,9 @@ ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_ou
         *layer1_out = residual;
     }
     third_.step(residual);
+    if (fourth_) {
+        fourth_->step(residual);
+    }
 
     previous_[0] = previous_[1];
     previous_[1] = token;

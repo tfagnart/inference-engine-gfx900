@@ -11,8 +11,8 @@ namespace {
 
 constexpr std::size_t expert_count = 256;
 constexpr std::size_t expert_width = 512;
-constexpr std::array<std::uint32_t, 3> expert_gate_up_types{16, 29, 16};
-constexpr std::array<std::uint32_t, 3> expert_down_types{21, 16, 17};
+constexpr std::array<std::uint32_t, 4> expert_gate_up_types{16, 29, 16, 22};
+constexpr std::array<std::uint32_t, 4> expert_down_types{21, 16, 17, 22};
 
 void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down, std::size_t id,
             std::span<const float, model_width> input, std::span<float, model_width> output) {
@@ -29,17 +29,17 @@ void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down
 } // namespace
 
 Moe::Moe(const GgufFile& weights, std::size_t layer)
-    : router_(require_tensor(weights, linear_block(layer) + "ffn_gate_inp.weight", 0, {model_width, expert_count})),
-      expert_gate_(require_tensor(weights, linear_block(layer) + "ffn_gate_exps.weight", expert_gate_up_types.at(layer),
+    : router_(require_tensor(weights, moe_block(layer) + "ffn_gate_inp.weight", 0, {model_width, expert_count})),
+      expert_gate_(require_tensor(weights, moe_block(layer) + "ffn_gate_exps.weight", expert_gate_up_types.at(layer),
                                   {model_width, expert_width, expert_count})),
-      expert_up_(require_tensor(weights, linear_block(layer) + "ffn_up_exps.weight", expert_gate_up_types.at(layer),
+      expert_up_(require_tensor(weights, moe_block(layer) + "ffn_up_exps.weight", expert_gate_up_types.at(layer),
                                 {model_width, expert_width, expert_count})),
-      expert_down_(require_tensor(weights, linear_block(layer) + "ffn_down_exps.weight", expert_down_types.at(layer),
+      expert_down_(require_tensor(weights, moe_block(layer) + "ffn_down_exps.weight", expert_down_types.at(layer),
                                   {expert_width, model_width, expert_count})),
-      shared_router_(require_tensor(weights, linear_block(layer) + "ffn_gate_inp_shexp.weight", 0, {model_width})),
-      shared_gate_(require_tensor(weights, linear_block(layer) + "ffn_gate_shexp.weight", 8, {model_width, expert_width})),
-      shared_up_(require_tensor(weights, linear_block(layer) + "ffn_up_shexp.weight", 8, {model_width, expert_width})),
-      shared_down_(require_tensor(weights, linear_block(layer) + "ffn_down_shexp.weight", 8, {expert_width, model_width})) {
+      shared_router_(require_tensor(weights, moe_block(layer) + "ffn_gate_inp_shexp.weight", 0, {model_width})),
+      shared_gate_(require_tensor(weights, moe_block(layer) + "ffn_gate_shexp.weight", 8, {model_width, expert_width})),
+      shared_up_(require_tensor(weights, moe_block(layer) + "ffn_up_shexp.weight", 8, {model_width, expert_width})),
+      shared_down_(require_tensor(weights, moe_block(layer) + "ffn_down_shexp.weight", 8, {expert_width, model_width})) {
     const float scale = weights.metadata_float32("qwen4exp.expert_weights_scale").value_or(1.0f);
     // ggml treats expert_weights_scale 0 as 1, so accept both.
     if (weights.metadata_unsigned("qwen4exp.expert_used_count") != std::tuple_size_v<ExpertIds> ||
