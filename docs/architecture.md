@@ -141,6 +141,13 @@ redimensionnées sur une grille de multiples de 32, par bicubique
 avec antirepliement, puis normalisées avec la moyenne et l’écart type
 du GGUF (`0,5` sur chaque canal dans les deux fichiers).
 
+Pour une image fixe, les deux convolutions de patch reçoivent la même
+image. Sur CPU, `ggml_conv_2d` utilise des opérandes FP16 et accumule en
+F32. Les deux sorties sont additionnées avant le biais. Chaque groupe
+2×2 est rangé haut gauche, haut droite, bas gauche, bas droite. La
+grille apprise 48×48 est interpolée en bilinéaire avec coins alignés,
+puis rangée dans le même ordre avant son addition aux patches.
+
 Le [projecteur BF16 ISTA][vision-bf16] est la référence OCR ;
 son SHA‑256 est `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a`.
 Le projecteur Q8_0 garde les poids des patches et les biais en F32,

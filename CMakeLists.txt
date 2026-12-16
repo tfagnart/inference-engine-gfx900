@@ -20,6 +20,11 @@ target_link_libraries(gfx900-vision PUBLIC gfx900-gguf)
 
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 if(GFX900_LLAMA_CPP)
+    target_sources(gfx900-vision PRIVATE src/vision_patch.cpp)
+    target_include_directories(gfx900-vision PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
+    target_link_libraries(gfx900-vision PRIVATE
+        "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
+
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
         src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp
         src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp)

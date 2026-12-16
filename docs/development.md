@@ -29,7 +29,9 @@ nécessaires et garde son propre chemin d’exécution.
 | Tronc texte CPU | 40 couches hors MTP, formats GGUF vérifiés par rôle, résidus comparés en isolation puis enchaînés, et exclusion au budget natif vérifiée sur l’indexeur. |
 | Logits et décodage CPU | Tête isolée exacte sur les 248 320 logits ; 32 identifiants gloutons reproduits depuis le prompt de référence. |
 | Prétraitement image | Dimensions et pixels normalisés identiques à `mtmd` sur six cas, pour les projecteurs Q8_0 et BF16. |
-| Encodeur et entrée image | Valider les patches, l’encodeur et la projection, intégrer les positions image, puis comparer la qualité OCR Q8_0 au BF16. |
+| Patches et positions vision | `patch_bias` et `inp_pos_emb` identiques à `mtmd` sur cinq cas et les deux projecteurs, grille native 48×48 comprise. |
+| Encodeur et projection vision | Valider un bloc isolé (normes, QKV, RoPE vision, attention, FFN), puis les 27 blocs enchaînés et la projection 2×2 vers la largeur texte. |
+| Insertion image et OCR | Vérifier les coordonnées IM-RoPE, les indices de cache et l’historique PLE, puis mesurer l’OCR Q8_0 et BF16 sur les mêmes images. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
 ## Contrôles pour `blk.3`
@@ -51,3 +53,11 @@ et exerce les états successifs des quatre blocs.
   rejouer les hyper-connexions avec les sorties capturées. Mesurer ensuite
   le résidu du bloc complet, d’abord sur le résidu amont capturé puis
   en repartant des identifiants du prompt.
+
+## Contrôles pour le premier bloc vision
+
+Alimenter le bloc avec `inp_pos_emb` capturé pour chaque projecteur.
+Vérifier les quatre plans de positions `(y, x, y, x)` dans l’ordre
+exact des patches, puis `ln1-0`, `Qcur_rope-0`, `Kcur_rope-0`,
+`attn_out-0`, `ffn_out-0` et `layer_out-0` sur une grille carrée et une
+grille rectangulaire. Enchaîner les blocs après ces contrôles isolés.

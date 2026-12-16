@@ -379,6 +379,52 @@ for `80×112`; the pinned processor and Pillow differ by at most one
 8-bit value per channel for `452×137`. The pinned processor is the
 engine's reference.
 
+## Vision patches and learned positions
+
+Configure with `-DGFX900_LLAMA_CPP="$llama"` to build the patch path
+alongside preprocessing in `gfx900-vision`. The reference loads only
+the projector and runs `mtmd` on CPU with one thread and flash attention
+disabled, stopping the graph at `inp_pos_emb`:
+
+```sh
+cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$llama"
+cmake --build "$project/build" --target gfx900-vision
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+    -I"$project/src" -isystem "$llama/include" -isystem "$llama/ggml/include" \
+    -isystem "$llama/tools/mtmd" -isystem "$llama/common" -isystem "$llama/src" \
+    "$project/tools/reference/vision_patch.cpp" \
+    "$project/build/libgfx900-vision.a" "$project/build/libgfx900-gguf.a" \
+    -L"$llama/build/bin" -Wl,-rpath,"$llama/build/bin" -lmtmd -lggml -lggml-cpu -lggml-base \
+    -o "$project/build/gfx900-check-vision-patch"
+for type in Q8_0 BF16; do
+    GGML_DISABLE_VULKAN=1 "$project/build/gfx900-check-vision-patch" \
+        "$project/models/mmproj-Qwen4-35B-A3B-$type.gguf"
+done
+```
+
+`GGML_DISABLE_VULKAN=1` keeps the CPU verifier from probing the Vulkan
+device at startup; the pinned Vulkan registry otherwise reports a
+leak under LeakSanitizer, even though no GPU graph is run.
+For the sanitizer run, use a separate Debug build with
+`-O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie`
+and link the verifier with `-fsanitize=address,undefined -no-pie`.
+
+The verifier checks every value of `patch_bias` and `inp_pos_emb` at
+the same patch index. It tests position addition with both the captured
+and engine-generated patches, using `5e-6 + 2e-6 * abs(reference)`.
+The 768×768 case exercises the native 48×48 grid without interpolation;
+32×1024 interpolates down to two patches on one axis and up to 64 on the
+other.
+Both projectors store identical F32 bytes for the two patch kernels,
+their shared bias, and the learned grid.
+
+On the Debian Ryzen 5600X, all five inputs (`96×96`, `80×112`,
+`452×137`, `32×1024`, `768×768`) give zero max and RMS error for all
+three comparisons, for both projectors in Release and ASan/UBSan.
+Each comparison covers 3,138,048 values per projector across the five
+inputs. Misaligned, truncated and overflowing RGB dimensions and a
+wrong-sized patch buffer are rejected. Strata stayed active.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
