@@ -5,10 +5,12 @@
 
 namespace gfx900 {
 
-// QSA indexer for blk.3 and one contiguous text sequence. The GGUF must outlive it.
+// QSA indexer for one sparse-attention block and one contiguous text sequence.
+// The (weights, budget) form is the blk.3 shorthand. The GGUF must outlive it.
 class SparseIndexer {
 public:
     explicit SparseIndexer(const GgufFile& weights, std::size_t top_k_override = 0);
+    explicit SparseIndexer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override);
 
     // The returned positions are ascending and valid until the next step.
     std::span<const std::size_t> step(std::span<const float, model_width> input);

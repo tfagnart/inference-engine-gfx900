@@ -10,8 +10,11 @@
 namespace gfx900 {
 
 SparseIndexer::SparseIndexer(const GgufFile& weights, std::size_t top_k_override)
-    : key_(require_tensor(weights, "blk.3.indexer.k_proj.weight", 30, {model_width, width})),
-      query_(require_tensor(weights, "blk.3.indexer.q_proj.weight", 30, {model_width, heads * width})),
+    : SparseIndexer(weights, 3, top_k_override) {}
+
+SparseIndexer::SparseIndexer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override)
+    : key_(require_tensor(weights, sparse_block(layer) + "indexer.k_proj.weight", 30, {model_width, width})),
+      query_(require_tensor(weights, sparse_block(layer) + "indexer.q_proj.weight", 30, {model_width, heads * width})),
       rope_(weights),
       epsilon_(weights.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(0.0f)) {
     const auto model_budget = weights.metadata_unsigned("qwen4exp.attention.indexer.top_k");
@@ -24,8 +27,9 @@ SparseIndexer::SparseIndexer(const GgufFile& weights, std::size_t top_k_override
     }
     pool_budget_ = budget / pool_size;
     selected_.reserve(budget + pool_size - 1);
-    read_float_tensor(weights, "blk.3.indexer.k_norm.weight", {width}, key_norm_);
-    read_float_tensor(weights, "blk.3.indexer.q_norm.weight", {width}, query_norm_);
+    const auto prefix = sparse_block(layer);
+    read_float_tensor(weights, prefix + "indexer.k_norm.weight", {width}, key_norm_);
+    read_float_tensor(weights, prefix + "indexer.q_norm.weight", {width}, query_norm_);
 }
 
 std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_width> input) {

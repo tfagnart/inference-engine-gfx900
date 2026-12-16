@@ -5,8 +5,8 @@
 namespace gfx900 {
 
 LinearLayer::LinearLayer(const GgufFile& weights, std::size_t layer)
-    : attn_(weights, linear_block(layer) + "hc_attn"),
-      ffn_(weights, linear_block(layer) + "hc_ffn"),
+    : attn_(weights, recurrent_block(layer) + "hc_attn"),
+      ffn_(weights, recurrent_block(layer) + "hc_ffn"),
       delta_(weights, layer), moe_(weights, layer) {}
 
 void LinearLayer::step(ResidualStreams& residual) {

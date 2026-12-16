@@ -50,5 +50,8 @@ if(BUILD_TESTING)
 
         add_executable(gfx900-check-sparse tests/reference_sparse.cpp)
         target_link_libraries(gfx900-check-sparse PRIVATE gfx900-text)
+
+        add_executable(gfx900-check-trunk tests/reference_trunk.cpp)
+        target_link_libraries(gfx900-check-trunk PRIVATE gfx900-text)
     endif()
 endif()

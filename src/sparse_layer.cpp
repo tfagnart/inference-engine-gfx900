@@ -1,10 +1,15 @@
 #include "sparse_layer.hpp"
 
+#include "model_tensor.hpp"
+
 namespace gfx900 {
 
 SparseLayer::SparseLayer(const GgufFile& weights, std::size_t top_k_override)
-    : attn_(weights, "blk.3.hc_attn"), ffn_(weights, "blk.3.hc_ffn"), indexer_(weights, top_k_override),
-      attention_(weights), moe_(weights, 3) {}
+    : SparseLayer(weights, 3, top_k_override) {}
+
+SparseLayer::SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override)
+    : attn_(weights, sparse_block(layer) + "hc_attn"), ffn_(weights, sparse_block(layer) + "hc_ffn"),
+      indexer_(weights, layer, top_k_override), attention_(weights, layer), moe_(weights, layer) {}
 
 void SparseLayer::step(ResidualStreams& residual) {
     std::array<float, model_width> output;

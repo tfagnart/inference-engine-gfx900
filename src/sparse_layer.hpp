@@ -7,10 +7,12 @@
 
 namespace gfx900 {
 
-// blk.3 sparse-attention block for one contiguous text sequence. The GGUF must outlive it.
+// One sparse-attention block for one contiguous text sequence. The (weights, budget) form is
+// the blk.3 shorthand. The GGUF must outlive it.
 class SparseLayer {
 public:
     explicit SparseLayer(const GgufFile& weights, std::size_t top_k_override = 0);
+    SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override);
 
     void step(ResidualStreams& residual);
 

@@ -4,30 +4,52 @@
 #include <array>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
+#include <string>
 
 #include "gguf.hpp"
 
 namespace gfx900 {
 
-inline std::string linear_block(std::size_t layer) {
-    if (layer > 2) {
-        throw std::runtime_error("unsupported Qwen4 linear layer: " + std::to_string(layer));
+// Blocks 0–39; block 40 is the MTP layer and is never loaded by the trunk.
+inline std::string block_prefix(std::size_t layer) {
+    if (layer > 39) {
+        throw std::runtime_error("unsupported Qwen4 layer: " + std::to_string(layer));
     }
     return "blk." + std::to_string(layer) + ".";
 }
 
-inline std::string moe_block(std::size_t layer) {
-    return layer == 3 ? "blk.3." : linear_block(layer);
+// DeltaNet blocks: every index that is not a sparse-attention block.
+inline std::string recurrent_block(std::size_t layer) {
+    if (layer > 39 || layer % 4 == 3) {
+        throw std::runtime_error("unsupported Qwen4 DeltaNet layer: " + std::to_string(layer));
+    }
+    return block_prefix(layer);
+}
+
+// Sparse-attention blocks: full_attention_interval 4 puts them at indices 3, 7, ..., 39.
+inline std::string sparse_block(std::size_t layer) {
+    if (layer > 39 || layer % 4 != 3) {
+        throw std::runtime_error("unsupported Qwen4 sparse layer: " + std::to_string(layer));
+    }
+    return block_prefix(layer);
+}
+
+inline const GgufTensor& require_tensor(const GgufFile& weights, std::string_view name,
+                                        std::span<const std::uint32_t> types,
+                                        std::initializer_list<std::uint64_t> shape) {
+    const auto& tensor = weights.tensor(name);
+    if (std::ranges::find(types, tensor.type) == types.end() ||
+        !std::equal(tensor.shape.begin(), tensor.shape.end(), shape.begin(), shape.end())) {
+        throw std::runtime_error("unexpected tensor type or shape: " + std::string(name));
+    }
+    return tensor;
 }
 
 inline const GgufTensor& require_tensor(const GgufFile& weights, std::string_view name, std::uint32_t type,
                                         std::initializer_list<std::uint64_t> shape) {
-    const auto& tensor = weights.tensor(name);
-    if (tensor.type != type || !std::equal(tensor.shape.begin(), tensor.shape.end(), shape.begin(), shape.end())) {
-        throw std::runtime_error("unexpected tensor type or shape: " + std::string(name));
-    }
-    return tensor;
+    return require_tensor(weights, name, std::span(&type, 1), shape);
 }
 
 template<std::size_t Width>
