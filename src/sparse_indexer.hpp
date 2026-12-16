@@ -1,0 +1,35 @@
+#pragma once
+
+#include "hyper_connection.hpp"
+#include "text_rope.hpp"
+
+namespace gfx900 {
+
+// QSA indexer for blk.3 and one contiguous text sequence. The GGUF must outlive it.
+class SparseIndexer {
+public:
+    explicit SparseIndexer(const GgufFile& weights, std::size_t top_k_override = 0);
+
+    // The returned positions are ascending and valid until the next step.
+    std::span<const std::size_t> step(std::span<const float, model_width> input);
+
+private:
+    static constexpr std::size_t width = 128;
+    static constexpr std::size_t heads = 4;
+    // shortcut: the verified ISTA shard uses four tokens per pool; read signed metadata arrays for other variants.
+    static constexpr std::size_t pool_size = 4;
+
+    const GgufTensor& key_;
+    const GgufTensor& query_;
+    TextRope rope_;
+    std::array<float, width> key_norm_, query_norm_;
+    float epsilon_;
+    std::size_t pool_budget_;
+    std::size_t position_ = 0;
+    std::array<std::array<std::uint16_t, width>, pool_size - 1> tail_;
+    std::vector<std::array<std::uint16_t, width>> pooled_;
+    std::vector<std::pair<float, std::size_t>> scores_;
+    std::vector<std::size_t> selected_;
+};
+
+} // namespace gfx900
