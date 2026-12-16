@@ -36,7 +36,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Cache sparse multimodal | Sélections exactes sur deux grilles rectangulaires ; chaque clé de pool utilise les coordonnées de son premier membre. La régression texte de `blk.3` passe aux deux budgets. |
 | Insertion image | Depuis les pixels, vecteurs projetés et indices PLE exacts, résidu `blk.3` et logits comparés au prompt mixte de référence ; même premier ID glouton sur les deux projecteurs. |
 | Tokenizer Qwen4 | 4 570 identifiants exacts contre le tokenizer `llama.cpp` épinglé, avec aller-retour octet par octet pour le texte littéral. |
-| OCR Q8_0 et BF16 | Mesurer les deux projecteurs sur les mêmes images avec des transcriptions de référence. |
+| OCR Q8_0 et BF16 | Les deux projecteurs transcrivent exactement les 108 caractères de trois images synthétiques ; le contrôle Q8_0 sous ASan/UBSan reproduit la sortie Release. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
 ## Contrôles pour `blk.3`

@@ -40,6 +40,10 @@ if(GFX900_LLAMA_CPP)
     target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
+
+    add_executable(gfx900-generate src/generate.cpp)
+    target_include_directories(gfx900-generate SYSTEM PRIVATE "${GFX900_LLAMA_CPP}/vendor/stb")
+    target_link_libraries(gfx900-generate PRIVATE gfx900-text gfx900-vision gfx900-tokenizer)
 endif()
 
 include(CTest)

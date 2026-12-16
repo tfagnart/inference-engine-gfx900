@@ -28,7 +28,23 @@ ctest --test-dir build --output-on-failure
 
 Le lecteur fait un `mmap` en lecture seule. La commande vérifie les en-têtes et les plages de tenseurs sans parcourir les données des poids ni allouer de VRAM. À ce stade elle ne génère pas de tokens.
 
+## Générer du texte
+
+Avec le [checkout `llama.cpp` épinglé](tools/reference/README.md#build-and-run-on-debian)
+et ses bibliothèques ggml CPU compilées :
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGFX900_LLAMA_CPP="$HOME/llama.cpp"
+cmake --build build --target gfx900-generate
+./build/gfx900-generate -- 'Quelle est la capitale de la France ?'
+./build/gfx900-generate --image document.png -- 'Transcris le texte visible.'
+```
+
+Le moteur prend un seul prompt et, en option, une image PNG ou JPEG. Il écrit
+le texte en sortie standard et les temps de vision, de préremplissage et de
+décodage sur la sortie d’erreur.
+
 Voir [les jalons et la méthode de validation](docs/development.md),
 [l’architecture et les sources](docs/architecture.md) et
 [la référence CPU](tools/reference/README.md) pour reproduire les premiers
-logits avec `llama.cpp`.
+logits avec `llama.cpp` et les mesures OCR.

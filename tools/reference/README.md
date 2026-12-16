@@ -635,6 +635,73 @@ Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
 this GGUF smoke test does not compare the chat encodings.
 
+## Standalone CLI and OCR
+
+Build `gfx900-generate` with the pinned checkout and its CPU ggml libraries:
+
+```sh
+cmake -S "$project" -B "$project/build" -DCMAKE_BUILD_TYPE=Release \
+    -DGFX900_LLAMA_CPP="$llama"
+cmake --build "$project/build" --target gfx900-generate
+cli="$project/build/gfx900-generate"
+"$cli" --models "$project/models" --tokens 24 -- \
+    'Réponds en un mot : quelle est la capitale de la France ?'
+```
+
+The CLI runs a single greedy turn with reasoning off. User text is literal,
+including strings that spell control tokens. An optional PNG or JPEG is
+inserted before it. The CLI writes decoded text to stdout and prints timings
+on stderr. `image_ms` includes the projector and image load and the vision
+tower; `prefill_ms` includes all decoder input cells and the first logits.
+The first token is chosen from those logits. `decode_steps` counts subsequent
+forward passes, including the pass that produces the stop token when present.
+The real GGUF's five end-of-generation IDs are `248044`, `248046`, `248063`,
+`248064` and `248065`. The executable links ggml CPU/base without `libllama`
+or `libmtmd`.
+
+Run OCR with Strata paused after its slot goes idle; restore its observed
+preset afterward. Use Pillow 13.0.0 and `JetBrainsMonoNerdFont-Regular.ttf`
+(SHA-256 `1c680e8cde9fcf8b88a5605ce8d1fb94dd3fb15841f7ca7bf4c55664855e5611`)
+to reproduce the images:
+
+```sh
+font=/path/to/JetBrainsMonoNerdFont-Regular.ttf
+scratch=$(mktemp -d "$project/build/ocr.XXXXXXXX")
+python3 "$project/tools/reference/ocr_fixtures.py" "$scratch/fixtures" "$font"
+prompt="Transcris uniquement le texte visible. Respecte les majuscules, les accents et les sauts de ligne. N’ajoute rien d’autre."
+for type in Q8_0 BF16; do
+    mkdir "$scratch/$type"
+    for name in reference receipt light-print; do
+        "$cli" --models "$project/models" --tokens 64 \
+            --image "$scratch/fixtures/$name.png" \
+            --projector "$project/models/mmproj-Qwen4-35B-A3B-$type.gguf" -- "$prompt" \
+            >"$scratch/$type/$name.txt" 2>"$scratch/$type/$name.time"
+    done
+done
+python3 "$project/tools/reference/ocr_score.py" "$scratch/fixtures/expected.json" \
+    "$scratch/Q8_0" "$scratch/BF16"
+```
+
+Character error rate (CER) is Levenshtein edits divided by ground-truth
+characters after NFC and line-ending normalization and removal of one
+terminal newline. Internal whitespace is significant. The aggregate divides
+total edits by total reference characters.
+
+On the Ryzen 5 5600X, the text smoke test produced `Paris`. Q8_0 and
+BF16 returned byte-identical text across the three OCR cases, with zero
+edits out of 108 reference characters. The ASan/UBSan Q8_0 run on
+`reference.png` matched the Release output byte for byte.
+
+| Fixture | Image rows | Q8_0 vision / prefill / decode (s) | BF16 vision / prefill / decode (s) |
+|---|---:|---:|---:|
+| `reference` | 70 | 2.89 / 24.59 / 3.28 | 3.66 / 22.35 / 3.11 |
+| `receipt` | 70 | 2.63 / 22.88 / 6.24 | 3.36 / 22.38 / 6.11 |
+| `light-print` | 60 | 2.22 / 20.78 / 4.61 | 2.89 / 20.62 / 4.50 |
+
+These are single CPU runs per fixture and projector, with 58 text tokens
+and 16, 31 and 23 decode steps respectively. They measure three synthetic
+images, so equal CER here does not establish general OCR equivalence.
+
 [qwen]: https://huggingface.co/Qwen/Qwen4-35B-A3B
 [tokenizer]: https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md
 [qwen4]: https://github.com/ggml-org/llama.cpp/pull/33626
