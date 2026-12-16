@@ -32,7 +32,8 @@ SparseIndexer::SparseIndexer(const GgufFile& weights, std::size_t layer, std::si
     read_float_tensor(weights, prefix + "indexer.q_norm.weight", {width}, query_norm_);
 }
 
-std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_width> input) {
+std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_width> input,
+                                                const RopePosition* rope_position) {
     std::array<float, width> raw;
     cpu_matvec(key_, input, raw);
     std::array<std::uint16_t, width> current;
@@ -47,7 +48,13 @@ std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_wi
             raw[i] = (raw[i] + ggml_fp16_to_fp32(tail_[1][i]) +
                       ggml_fp16_to_fp32(tail_[2][i]) + ggml_fp16_to_fp32(current[i])) / pool_size;
         }
-        rope_.normalize(raw, key_norm_, epsilon_, position_ + 1 - pool_size);
+        // Pool member coords may differ from this token's; the pool key uses the first member's,
+        // falling back to its text position when it was given without coords.
+        if (first_pool_position_) {
+            rope_.normalize(raw, key_norm_, epsilon_, *first_pool_position_);
+        } else {
+            rope_.normalize(raw, key_norm_, epsilon_, position_ + 1 - pool_size);
+        }
         ggml_fp32_to_fp16_row(raw.data(), new_pool.data(), width);
     }
 
@@ -58,7 +65,11 @@ std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_wi
     } else {
         std::array<float, heads * width> query;
         cpu_matvec(query_, input, query);
-        rope_.normalize(query, query_norm_, epsilon_, position_);
+        if (rope_position) {
+            rope_.normalize(query, query_norm_, epsilon_, *rope_position);
+        } else {
+            rope_.normalize(query, query_norm_, epsilon_, position_);
+        }
         const float weight = 1.0f / std::sqrt(static_cast<float>(width));
         scores_.resize(pools);
         std::array<float, width> key;
@@ -93,6 +104,9 @@ std::span<const std::size_t> SparseIndexer::step(std::span<const float, model_wi
         pooled_.push_back(new_pool);
     } else {
         tail_[tail_size - 1] = current;
+    }
+    if (tail_size == 1) {
+        first_pool_position_ = rope_position ? std::optional<RopePosition>{*rope_position} : std::nullopt;
     }
     ++position_;
     return selected_;

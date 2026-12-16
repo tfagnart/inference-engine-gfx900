@@ -40,7 +40,8 @@ SparseAttention::SparseAttention(const GgufFile& weights, std::size_t layer)
 }
 
 void SparseAttention::step(std::span<const float, model_width> input, std::span<const std::size_t> selected,
-                           std::span<float, model_width> output, std::array<float, query_width>* pre_gate) {
+                           std::span<float, model_width> output, std::array<float, query_width>* pre_gate,
+                           const RopePosition* rope_position) {
     const auto position = cache_.size();
     if (selected.empty() || !std::ranges::is_sorted(selected) ||
         std::ranges::adjacent_find(selected) != selected.end() || selected.back() > position) {
@@ -56,8 +57,13 @@ void SparseAttention::step(std::span<const float, model_width> input, std::span<
     for (std::size_t offset = 0; offset < query_width; offset += head_width) {
         std::copy_n(query_gate.begin() + 2 * offset, head_width, query.begin() + offset);
     }
-    rope_.normalize(query, query_norm_, epsilon_, position);
-    rope_.normalize(key, key_norm_, epsilon_, position);
+    if (rope_position) {
+        rope_.normalize(query, query_norm_, epsilon_, *rope_position);
+        rope_.normalize(key, key_norm_, epsilon_, *rope_position);
+    } else {
+        rope_.normalize(query, query_norm_, epsilon_, position);
+        rope_.normalize(key, key_norm_, epsilon_, position);
+    }
     Kv current;
     ggml_fp32_to_fp16_row(key.data(), current.key.data(), kv_width);
     ggml_fp32_to_fp16_row(value.data(), current.value.data(), kv_width);

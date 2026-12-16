@@ -11,12 +11,12 @@ SparseLayer::SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t
     : attn_(weights, sparse_block(layer) + "hc_attn"), ffn_(weights, sparse_block(layer) + "hc_ffn"),
       indexer_(weights, layer, top_k_override), attention_(weights, layer), moe_(weights, layer) {}
 
-void SparseLayer::step(ResidualStreams& residual) {
+void SparseLayer::step(ResidualStreams& residual, const RopePosition* rope_position) {
     std::array<float, model_width> output;
 
     const auto attn = attn_.mix(residual);
-    const auto selected = indexer_.step(attn.input);
-    attention_.step(attn.input, selected, output);
+    const auto selected = indexer_.step(attn.input, rope_position);
+    attention_.step(attn.input, selected, output, nullptr, rope_position);
     HyperConnection::combine(residual, output, attn.inject_logits);
 
     const auto ffn = ffn_.mix(residual);

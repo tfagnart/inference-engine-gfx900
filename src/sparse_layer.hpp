@@ -4,6 +4,7 @@
 #include "moe.hpp"
 #include "sparse_attention.hpp"
 #include "sparse_indexer.hpp"
+#include "text_rope.hpp"
 
 namespace gfx900 {
 
@@ -14,7 +15,7 @@ public:
     explicit SparseLayer(const GgufFile& weights, std::size_t top_k_override = 0);
     SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override);
 
-    void step(ResidualStreams& residual);
+    void step(ResidualStreams& residual, const RopePosition* rope_position = nullptr);
 
 private:
     HyperConnection attn_, ffn_;

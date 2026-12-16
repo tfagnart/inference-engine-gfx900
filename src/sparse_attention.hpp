@@ -14,7 +14,8 @@ public:
     explicit SparseAttention(const GgufFile& weights);
     explicit SparseAttention(const GgufFile& weights, std::size_t layer);
     void step(std::span<const float, model_width> input, std::span<const std::size_t> selected,
-              std::span<float, model_width> output, std::array<float, query_width>* pre_gate = nullptr);
+              std::span<float, model_width> output, std::array<float, query_width>* pre_gate = nullptr,
+              const RopePosition* rope_position = nullptr);
 
 private:
     static constexpr std::size_t head_width = 256;

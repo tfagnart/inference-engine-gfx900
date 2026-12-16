@@ -33,6 +33,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Premier bloc vision | Positions exactes et erreurs maximale et RMS nulles à chaque point de contrôle, en isolation et après les patches, sur Q8_0 et BF16. |
 | Encodeur et projection vision | Les 27 blocs, la dernière normalisation et la projection 2×2 concordent exactement avec `mtmd` pour les deux projecteurs. |
 | IM-RoPE du décodeur | Coordonnées séparées validées contre ggml à deux largeurs de tête et parité exacte du chemin scalaire sur les positions texte testées. |
+| Cache sparse multimodal | Sélections exactes sur deux grilles rectangulaires ; chaque clé de pool utilise les coordonnées de son premier membre. La régression texte de `blk.3` passe aux deux budgets. |
 | Insertion image et OCR | Vérifier les coordonnées IM-RoPE, les indices de cache et l’historique PLE, puis mesurer l’OCR Q8_0 et BF16 sur les mêmes images. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 

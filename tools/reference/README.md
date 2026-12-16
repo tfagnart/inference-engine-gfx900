@@ -500,6 +500,69 @@ error `2.38e-7` at both widths, RMS `2.35e-8` at width 128 and `2.00e-8`
 at width 256. All tested scalar positions match bit for bit. Strata stays
 active during this isolated check.
 
+## Mixed prompt reference
+
+The CPU oracle uses the same pinned revision, with repacking and flash
+attention disabled. It sends `Read this: `, a synthetic `80×112` RGB8 image
+and `\nAnswer:` through `mtmd` and `llama.cpp`. Text tokens decode serially;
+all eight projected image rows enter one decode batch. Run with Strata
+stopped for the full-model capture:
+
+```sh
+test "$(git -C "$llama" rev-parse HEAD)" = ad4b0a3092d6ceec471ec6c973adbba817380351
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+    -I"$llama/include" -I"$llama/ggml/include" -I"$llama/tools/mtmd" \
+    "$project/tools/reference/mixed.cpp" -L"$llama/build/bin" \
+    -Wl,-rpath,"$llama/build/bin" -lmtmd -lllama -lggml-base -o gfx900-reference-mixed
+projector="$project/models/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+GGML_DISABLE_VULKAN=1 ./gfx900-reference-mixed "$model" "$projector" > native.tsv 2> native.log
+GGML_DISABLE_VULKAN=1 ./gfx900-reference-mixed "$model" "$projector" --short > short.tsv 2> short.log
+GGML_DISABLE_VULKAN=1 ./gfx900-reference-mixed "$model" "$projector" --wide-short > wide-short.tsv 2> wide-short.log
+```
+
+In the 17-cell fixture, cells 5–12 hold the image. Cell 13 resumes text
+at `[9,9,9,0]`. Each projected row must match the decoder's initial
+residual in all four streams. The TSV records `position`, `ple` and
+`selected` as per-cell rows, plus projected image rows, `blk.3` attention
+input, pre-gate and output, `blk.3` residuals, text `blk.39` residuals,
+and the final suffix logits. With budget 8, cell 12 retains cells 0–7
+and its own incomplete tail; the native budget retains 0–12. Both
+reference runs choose greedy ID `1061`.
+
+The wider `452×137` fixture produces 56 image rows and 65 cells overall.
+It exercises pool ranking at budget 8, including pools that straddle the
+text/image boundaries:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-mixed-sparse
+for fixture in native short wide-short; do
+    "$project/build/gfx900-check-mixed-sparse" "$model" "$fixture.tsv"
+done
+```
+
+The checker calls the engine's indexer and attention on captured `blk.3`
+inputs. It requires exact cell selections, using the reference selections
+for the separate attention replay. The full image's reference projections
+use a matrix-matrix kernel, whereas the engine projects each cell
+separately. On the first eight image rows, an isolated pinned
+`ggml_mul_mat` versus `cpu_matvec` comparison found up to `1.19e-6` and
+`6.56e-7` of error in K and V before rotation or caching, respectively.
+For each tensor, four values crossed an FP16 rounding boundary.
+
+Release and ASan/UBSan give identical results on Debian:
+
+| Fixture | Pre-gate max / RMS | Projection max / RMS |
+| --- | ---: | ---: |
+| `native` | `5.59e-5` / `3.50e-7` | `9.24e-7` / `6.24e-8` |
+| `short` | `6.21e-5` / `3.71e-7` | `4.17e-7` / `5.78e-8` |
+| `wide-short` | `1.33e-4` / `9.79e-7` | `4.39e-4` / `1.50e-5` |
+
+The batched comparison uses fixture-specific max and RMS bounds in
+`tests/reference_mixed_sparse.cpp`. The existing isolated serial check
+retains its strict tolerance. In the wider fixture, replacing every RoPE
+position with the cell index changes 18 selections; rotating only pooled
+keys at their last member instead of their first changes four selections.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
