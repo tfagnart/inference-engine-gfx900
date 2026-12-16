@@ -154,6 +154,11 @@ avec 16 têtes de largeur 72 et des coordonnées `(y, x, y, x)` dans
 l’ordre des patches. Les deux sous-couches réinjectent leur sortie
 dans le résidu. Le contrôle CPU utilise le chemin sans flash attention.
 
+Après les 27 blocs, une dernière LayerNorm agit sur chaque patch.
+La projection regroupe les quatre patches de chaque cellule 2×2
+en un vecteur de largeur 4 608 et applique `mm.0`, GELU, puis `mm.2`.
+Elle livre un vecteur de largeur 2 048 par cellule pour le tronc texte.
+
 Le [projecteur BF16 ISTA][vision-bf16] est la référence OCR ;
 son SHA‑256 est `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a`.
 Le projecteur Q8_0 garde les poids des patches et les biais en F32,

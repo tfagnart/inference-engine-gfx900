@@ -31,7 +31,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Prétraitement image | Dimensions et pixels normalisés identiques à `mtmd` sur six cas, pour les projecteurs Q8_0 et BF16. |
 | Patches et positions vision | `patch_bias` et `inp_pos_emb` identiques à `mtmd` sur cinq cas et les deux projecteurs, grille native 48×48 comprise. |
 | Premier bloc vision | Positions exactes et erreurs maximale et RMS nulles à chaque point de contrôle, en isolation et après les patches, sur Q8_0 et BF16. |
-| Encodeur et projection vision | Valider les 27 blocs enchaînés, la dernière normalisation et la projection 2×2 vers la largeur texte. |
+| Encodeur et projection vision | Les 27 blocs, la dernière normalisation et la projection 2×2 concordent exactement avec `mtmd` pour les deux projecteurs. |
 | Insertion image et OCR | Vérifier les coordonnées IM-RoPE, les indices de cache et l’historique PLE, puis mesurer l’OCR Q8_0 et BF16 sur les mêmes images. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
@@ -62,3 +62,15 @@ Vérifier les quatre plans de positions `(y, x, y, x)` dans l’ordre
 exact des patches, puis `ln1-0`, `Qcur_rope-0`, `Kcur_rope-0`,
 `attn_out-0`, `ffn_out-0` et `layer_out-0` sur une grille carrée et une
 grille rectangulaire. Enchaîner les blocs après ces contrôles isolés.
+
+## Contrôles pour l’insertion image
+
+Capturer d’abord une image rectangulaire entre un préfixe et un suffixe
+texte, avec l’image entière dans le même lot de décodage de référence.
+Pour une grille fusionnée de largeur `nx` et de hauteur `ny`, comparer
+exactement les plans `[base, base + i/nx, base + i%nx, 0]` et la reprise
+du texte à `base + max(nx, ny)`. Vérifier séparément l’ordre causal des
+lignes de cache, la rotation de chaque clé agrégée à la position de son
+premier membre, et les indices PLE calculés avec le token image `248056`.
+Comparer ensuite les résidus et les logits du prompt mixte et rejouer
+la régression texte seul avant de passer à l’OCR.

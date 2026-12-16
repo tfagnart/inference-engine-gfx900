@@ -1,6 +1,7 @@
 #include "mtmd-image.h"
 #include "mtmd-subcontext.h"
 #include "vision_block.hpp"
+#include "vision_encoder.hpp"
 #include "vision_patch.hpp"
 
 #include <algorithm>
@@ -20,16 +21,21 @@
 namespace {
 
 constexpr std::size_t embedding_width = 1152;
+constexpr std::size_t projection_width = 2048;
 constexpr std::size_t patch_size = 16;
 constexpr int threads = 1;
 
+enum class Check { patches, block, tower };
+
 struct Capture {
-    bool block = false;
+    Check mode = Check::patches;
     std::int64_t patches = 0;
     std::vector<float> biased;
     std::vector<float> positioned;
     gfx900::VisionBlockTrace trace;
     std::vector<float> layer_out;
+    std::vector<float> normalized;
+    std::vector<float> projected;
 };
 
 struct BlockCheckpoint {
@@ -64,18 +70,23 @@ void copy_tensor(const ggml_tensor* tensor, ggml_type type, const std::array<std
 bool capture_vision(ggml_tensor* tensor, bool ask, void* user) {
     auto& capture = *static_cast<Capture*>(user);
     const std::string_view name = ggml_get_name(tensor);
+    const bool block = capture.mode == Check::block;
+    const bool tower = capture.mode == Check::tower;
+    const auto layer_name = block ? "layer_out-0" : "layer_out-26";
     auto* out = name == "patch_bias" ? &capture.biased :
                 name == "inp_pos_emb" ? &capture.positioned :
-                capture.block && name == "layer_out-0" ? &capture.layer_out : nullptr;
+                (block || tower) && name == layer_name ? &capture.layer_out :
+                tower && name == "norm_b-27" ? &capture.normalized : nullptr;
     if (out) {
         if (ask) {
             return true;
         }
         copy_tensor(tensor, GGML_TYPE_F32, {embedding_width, capture.patches, 1, 1}, *out);
         // The pinned CPU scheduler can stop its single split after this checkpoint.
-        return capture.block ? out != &capture.layer_out : out != &capture.positioned;
+        const auto* stop = block ? &capture.layer_out : &capture.positioned;
+        return tower || out != stop;
     }
-    if (capture.block) {
+    if (block) {
         for (const auto& point : block_checkpoints) {
             if (point.name != name) {
                 continue;
@@ -138,7 +149,23 @@ bool check_block(const gfx900::VisionBlock& block, std::span<const float> rows, 
     return compare("layer_out-0 (engine patches)", chained, capture.layer_out) && matched;
 }
 
-bool check(const gfx900::VisionPatch& patch, const gfx900::VisionBlock* block,
+bool check_tower(const gfx900::VisionEncoder& encoder, std::span<const float> rows, const Capture& capture,
+                 std::size_t patches_x, std::size_t patches_y) {
+    if (capture.layer_out.size() != capture.positioned.size()) {
+        throw std::runtime_error("mtmd did not capture the last vision block output");
+    }
+    const auto encoded = encoder.encode(capture.positioned, patches_x, patches_y);
+    const bool blocks_ok = compare("layer_out-26 (oracle patches)", encoded, capture.layer_out);
+    std::vector<float> normalized;
+    const auto isolated = encoder.project(capture.layer_out, &normalized);
+    const bool norm_ok = compare("norm_b-27 (oracle residual)", normalized, capture.normalized);
+    const bool project_ok = compare("projected (oracle residual)", isolated, capture.projected);
+    const auto chained = encoder.project(encoder.encode(rows, patches_x, patches_y));
+    const bool chain_ok = compare("projected (engine patches)", chained, capture.projected);
+    return blocks_ok && norm_ok && project_ok && chain_ok;
+}
+
+bool check(const gfx900::VisionPatch& patch, const gfx900::VisionBlock* block, const gfx900::VisionEncoder* encoder,
            const gfx900::VisionPreprocessor& preprocess,
            const mtmd_image_preprocessor_qwen3vl& reference_preprocess, mtmd_subcontext& oracle,
            Capture& capture, mtmd_image_size source, mtmd_image_size target) {
@@ -165,12 +192,17 @@ bool check(const gfx900::VisionPatch& patch, const gfx900::VisionBlock* block,
     const auto patches_y = actual.height / patch_size;
     const auto elements = patches_x * patches_y * embedding_width;
     capture = {};
-    capture.block = block != nullptr;
+    capture.mode = encoder ? Check::tower : block ? Check::block : Check::patches;
     capture.patches = static_cast<std::int64_t>(patches_x * patches_y);
     const mtmd_image_f32_batch batch{{image}};
     mtmd_subctx_encode_params parameters;
     parameters.n_threads = threads;
     parameters.imgs = &batch;
+    if (encoder) {
+        capture.projected.resize(patches_x * patches_y / 4 * projection_width,
+                                 std::numeric_limits<float>::quiet_NaN());
+        parameters.out_embd = &capture.projected;
+    }
     if (!oracle.encode(&parameters) ||
         capture.biased.size() != elements || capture.positioned.size() != elements) {
         throw std::runtime_error("mtmd did not capture both patch checkpoints at the expected shape");
@@ -184,7 +216,8 @@ bool check(const gfx900::VisionPatch& patch, const gfx900::VisionBlock* block,
     patch.add_positions(rows, patches_x, patches_y);
     const bool chain_ok = compare("inp_pos_emb (engine patches)", rows, capture.positioned);
     const bool block_ok = !block || check_block(*block, rows, capture, patches_x, patches_y);
-    return biased_ok && positions_ok && chain_ok && block_ok;
+    const bool tower_ok = !encoder || check_tower(*encoder, rows, capture, patches_x, patches_y);
+    return biased_ok && positions_ok && chain_ok && block_ok && tower_ok;
 }
 
 template<typename Operation>
@@ -200,9 +233,9 @@ bool rejects(Operation operation) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool check_first_block = argc == 3 && std::string_view(argv[2]) == "--block";
-    if (argc != 2 && !check_first_block) {
-        std::cerr << "Usage: " << argv[0] << " MMPROJ.gguf [--block]\n";
+    const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (argc != 2 && mode != "--block" && mode != "--tower") {
+        std::cerr << "Usage: " << argv[0] << " MMPROJ.gguf [--block|--tower]\n";
         return EXIT_FAILURE;
     }
     try {
@@ -210,8 +243,11 @@ int main(int argc, char** argv) {
         const gfx900::VisionPreprocessor preprocess(weights);
         const gfx900::VisionPatch patch(weights);
         std::optional<gfx900::VisionBlock> block;
-        if (check_first_block) {
+        std::optional<gfx900::VisionEncoder> encoder;
+        if (mode == "--block") {
             block.emplace(weights, 0);
+        } else if (mode == "--tower") {
+            encoder.emplace(weights);
         }
         auto* cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu) {
@@ -230,10 +266,10 @@ int main(int argc, char** argv) {
                                    Case{{768, 768}, {768, 768}}};
         bool matched = true;
         std::cout << std::scientific << std::setprecision(6);
-        const auto case_count = check_first_block ? 3 : cases.size();
+        const auto case_count = (block || encoder) ? 3 : cases.size();
         for (const auto& test : std::span(cases).first(case_count)) {
-            matched = check(patch, block ? &*block : nullptr, preprocess, reference_preprocess, oracle,
-                            capture, test.source, test.target) && matched;
+            matched = check(patch, block ? &*block : nullptr, encoder ? &*encoder : nullptr,
+                            preprocess, reference_preprocess, oracle, capture, test.source, test.target) && matched;
         }
         constexpr auto oversized_edge = std::numeric_limits<std::size_t>::max() - 31;
         const bool rejected = rejects([&] { patch.project({31, 32, {}}); }) &&
@@ -250,7 +286,14 @@ int main(int argc, char** argv) {
         if (!block_rejected) {
             std::cerr << "accepted invalid vision block input\n";
         }
-        return matched && rejected && block_rejected ? EXIT_SUCCESS : EXIT_FAILURE;
+        const std::vector<float> partial_group(embedding_width);
+        const bool tower_rejected = !encoder || (rejects([&] { encoder->encode({}, 6, 6); }) &&
+                                                 rejects([&] { encoder->project({}); }) &&
+                                                 rejects([&] { encoder->project(partial_group); }));
+        if (!tower_rejected) {
+            std::cerr << "accepted invalid vision tower input\n";
+        }
+        return matched && rejected && block_rejected && tower_rejected ? EXIT_SUCCESS : EXIT_FAILURE;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return EXIT_FAILURE;

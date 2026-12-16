@@ -449,6 +449,28 @@ chained after patch projection. Each float checkpoint covers 336,384
 values across the three inputs. Both Q8_0 and BF16 pass in Release and
 ASan/UBSan, along with the patch-only regression.
 
+## Full vision encoder and projection
+
+Run the same cases through all 27 blocks and the final projector:
+
+```sh
+for type in Q8_0 BF16; do
+    GGML_DISABLE_VULKAN=1 "$project/build/gfx900-check-vision-patch" \
+        "$project/models/mmproj-Qwen4-35B-A3B-$type.gguf" --tower
+done
+```
+
+The verifier compares `layer_out-26` from the captured `inp_pos_emb`.
+Starting separately from the captured last residual, it compares
+`norm_b-27` and the projected rows. The last check starts at RGB8 and
+compares the final 2,048-wide rows returned by `mtmd`. All comparisons
+use `5e-6 + 2e-6 * abs(reference)`.
+
+The Debian Release and ASan/UBSan runs give zero maximum and RMS error
+at `layer_out-26`, `norm_b-27`, and the final rows, for both projectors.
+The three cases emit 9, 8, and 56 rows, for 149,504 output values per
+projector. The patch-only and first-block checks also pass.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;
