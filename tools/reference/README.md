@@ -597,6 +597,39 @@ changes the logits by `3.167` max / `0.550` RMS for Q8_0 and `3.641`
 max / `0.709` RMS for BF16, with the same greedy ID. The text-only
 five-token regression still matches all 32 greedy IDs in both builds.
 
+For a serial diagnostic, replay the whole-image fixture's exact PLE
+indices in each of eight one-row image decodes in the upstream CPU
+graph. This avoids changing the PLE history when splitting the image.
+The controlled run on Debian (`build/mixed-model-check.AKGaVZ7W/serial-control.cpp`)
+reduces the maximum `blk.3` residual error to `4.47e-8` for Q8_0 and
+`8.57e-8` for BF16. Final-logit RMS errors are `0.599` and `0.609`,
+respectively, with greedy ID `1061` in both cases.
+
+## Qwen4 tokenizer
+
+The standalone BPE tokenizer reads the ISTA vocabulary, merge table
+and token types from GGUF. It builds the pinned Unicode splitter from
+source and runs independently of the inference libraries. The tracked
+fixture stores literal UTF-8 bytes as hex, followed by token IDs from
+the pinned `llama-tokenize`:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-tokenizer
+"$project/build/gfx900-check-tokenizer" "$model" "$project/tests/fixtures/qwen4-tokenizer.tsv"
+```
+
+For literal inputs, the reference command is
+`GGML_DISABLE_VULKAN=1 "$llama/build/bin/llama-tokenize" -m "$model" --stdin --no-escape --no-parse-special --ids`,
+with the decoded bytes on stdin. The control rows omit
+`--no-parse-special`. Literal encode/decode must round-trip every byte
+in the fixture, including combining marks, whitespace and an embedded
+NUL. Explicit controls are looked up separately.
+
+Release and ASan/UBSan on Debian match all 229 IDs in the tracked cases,
+and 4,570 IDs after adding 64 generated multilingual cases (seed 211).
+Every literal case round-trips exactly. `ldd` shows no dependency on
+`libllama`, `libmtmd` or ggml for the tokenizer verifier.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;

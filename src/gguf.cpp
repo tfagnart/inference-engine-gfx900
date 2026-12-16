@@ -115,8 +115,17 @@ void read_array(Cursor& cursor, auto& value) {
             nested = true;
             pending_arrays += count;
         } else if (type == ValueType::string) {
-            for (std::uint64_t i = 0; i < count; ++i) {
-                cursor.string();
+            if (nested) {
+                for (std::uint64_t i = 0; i < count; ++i) {
+                    cursor.string();
+                }
+            } else {
+                std::vector<std::string_view> strings;
+                strings.reserve(count);
+                for (std::uint64_t i = 0; i < count; ++i) {
+                    strings.push_back(cursor.string());
+                }
+                value = std::move(strings);
             }
         } else if (type == ValueType::uint64 && !nested) {
             value = read_numeric_array<std::uint64_t, std::uint64_t>(cursor, count);
@@ -368,6 +377,16 @@ std::optional<std::string_view> GgufFile::metadata_string(std::string_view key) 
     if (it != metadata_.end()) {
         if (const auto value = std::get_if<std::string_view>(&it->second)) {
             return *value;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::span<const std::string_view>> GgufFile::metadata_string_array(std::string_view key) const {
+    const auto it = metadata_.find(key);
+    if (it != metadata_.end()) {
+        if (const auto values = std::get_if<std::vector<std::string_view>>(&it->second)) {
+            return std::span<const std::string_view>{*values};
         }
     }
     return std::nullopt;

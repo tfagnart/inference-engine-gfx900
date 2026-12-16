@@ -33,6 +33,7 @@ public:
     const GgufTensor& tensor(std::string_view name) const;
     std::span<const GgufTensor> tensors() const noexcept;
     std::optional<std::string_view> metadata_string(std::string_view key) const;
+    std::optional<std::span<const std::string_view>> metadata_string_array(std::string_view key) const;
     std::optional<std::uint64_t> metadata_unsigned(std::string_view key) const;
     std::optional<std::int32_t> metadata_int32(std::string_view key) const;
     std::optional<float> metadata_float32(std::string_view key) const;
@@ -46,7 +47,7 @@ private:
     using Metadata =
         std::variant<std::monostate, std::string_view, std::uint64_t, std::int32_t, float,
                      std::vector<std::uint64_t>, std::vector<std::int32_t>, std::vector<float>,
-                     std::span<const std::uint8_t>>;
+                     std::span<const std::uint8_t>, std::vector<std::string_view>>;
 
     template<typename Number>
     std::optional<std::span<const Number>> metadata_numeric_array(std::string_view key) const;

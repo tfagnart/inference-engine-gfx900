@@ -61,7 +61,7 @@ void append_matrix(std::vector<std::byte>& bytes, std::string_view name, std::ui
 
 std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor_offset = 0,
                               std::uint64_t rows = 2, std::uint8_t recurrent = 1) {
-    auto bytes = gguf_header(8);
+    auto bytes = gguf_header(9);
     append_string(bytes, "general.architecture");
     append_uint(bytes, 8, 4);         // String
     append_string(bytes, "qwen4exp");
@@ -71,6 +71,13 @@ std::vector<std::byte> sample(std::uint64_t row_size = 128, std::uint64_t tensor
     append_uint(bytes, 2, 8);
     append_string(bytes, "one");
     append_string(bytes, "two");
+    append_string(bytes, "test.nested_strings");
+    append_uint(bytes, 9, 4);         // Array of arrays
+    append_uint(bytes, 9, 4);
+    append_uint(bytes, 1, 8);
+    append_uint(bytes, 8, 4);         // Nested string array
+    append_uint(bytes, 1, 8);
+    append_string(bytes, "nested");
     append_string(bytes, "general.alignment");
     append_uint(bytes, 4, 4);         // UINT32
     append_uint(bytes, 64, 4);
@@ -260,6 +267,11 @@ int main() {
             check(!file.metadata_float32("split.tensors.count"), "signed integer read as float");
             check(!file.metadata_unsigned("split.tensors.count"), "integer type check");
             check(!file.metadata_string("tokenizer.ggml.tokens"), "string type check");
+            const auto tokens = file.metadata_string_array("tokenizer.ggml.tokens");
+            check(tokens && tokens->size() == 2 && (*tokens)[0] == "one" && (*tokens)[1] == "two",
+                  "string array");
+            check(!file.metadata_string_array("test.nested_strings"), "nested string array type check");
+            check(!file.metadata_string_array("general.architecture"), "scalar string array type check");
             check(!file.metadata_unsigned("missing"), "absent key");
             const auto ratios = file.metadata_int32_array("qwen4exp.attention.compress_ratios");
             check(ratios && ratios->size() == 2 && (*ratios)[0] == -1 && (*ratios)[1] == 4, "INT32 array");

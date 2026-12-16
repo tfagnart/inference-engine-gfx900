@@ -20,6 +20,14 @@ target_link_libraries(gfx900-vision PUBLIC gfx900-gguf)
 
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 if(GFX900_LLAMA_CPP)
+    add_library(gfx900-tokenizer STATIC src/tokenizer.cpp
+        "${GFX900_LLAMA_CPP}/src/unicode.cpp" "${GFX900_LLAMA_CPP}/src/unicode-data.cpp")
+    # Pinned upstream has an unused helper and triggers GCC's std::regex warning under ASan.
+    set_source_files_properties("${GFX900_LLAMA_CPP}/src/unicode.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-unused-function;$<$<CXX_COMPILER_ID:GNU>:-Wno-maybe-uninitialized>")
+    target_include_directories(gfx900-tokenizer PRIVATE "${GFX900_LLAMA_CPP}/src")
+    target_link_libraries(gfx900-tokenizer PUBLIC gfx900-gguf)
+
     target_sources(gfx900-vision PRIVATE src/vision_patch.cpp src/vision_block.cpp src/vision_encoder.cpp)
     target_include_directories(gfx900-vision PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_link_libraries(gfx900-vision PRIVATE
@@ -44,6 +52,9 @@ if(BUILD_TESTING)
     target_link_libraries(gfx900-check-embeddings PRIVATE gfx900-embeddings)
 
     if(TARGET gfx900-text)
+        add_executable(gfx900-check-tokenizer tests/reference_tokenizer.cpp)
+        target_link_libraries(gfx900-check-tokenizer PRIVATE gfx900-tokenizer)
+
         add_executable(gfx900-check-hyper-connection tests/reference_hyper_connection.cpp)
         target_link_libraries(gfx900-check-hyper-connection PRIVATE gfx900-text)
 
