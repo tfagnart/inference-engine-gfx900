@@ -56,17 +56,18 @@ DeltaNet propres à la séquence.
 
 Sur 15 tokens ISTA, les 120 identifiants d’expert concordent avec la
 référence. L’écart absolu maximal en sortie des deux couches est de
-`7,77 × 10⁻⁴` face au préremplissage en bloc et de `8,95 × 10⁻⁴` face à
-la référence token par token. Entre ses deux modes, `llama.cpp` présente
+`9,29 × 10⁻⁴` face au préremplissage en bloc et de `9,25 × 10⁻⁴` face à
+la référence token par token avec repacking. Entre ses deux modes, `llama.cpp` présente
 lui-même un écart maximal de `8,44 × 10⁻⁴` sur cette sortie.
 
 `blk.2` réutilise le même chemin DeltaNet et MoE, avec son propre état
 récurrent, des projections Q4_K et des experts IQ2_XXS/IQ2_XS. Le
-[contrôle CPU](../tools/reference/README.md) mesure les écarts séparément :
-`1,73 × 10⁻³` au maximum en sortie des trois couches face à l’oracle
-série, tandis que le rejeu de la projection Q4_K seule reste à
-`1,43 × 10⁻⁶`. Les hyper-connexions donnent une sortie identique avec les
-sorties DeltaNet et MoE de l’oracle.
+[contrôle CPU](../tools/reference/README.md) compare séparément les
+kernels avec et sans réorganisation des poids. Face à l’oracle série
+sans repacking, les trois premiers blocs concordent bit à bit sur le
+prompt de 15 tokens. Avec repacking, le rejeu de la projection Q4_K
+seule diffère de `1,43 × 10⁻⁶` au maximum, et ce type d’écart peut
+changer la quantification des activations des blocs suivants.
 
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
 
@@ -106,9 +107,8 @@ les trois projections de l’expert partagé sont `Q8_0`.
 
 Sur 15 tokens ISTA, les positions de l’indexeur et les experts du MoE
 concordent exactement sur les entrées capturées, au budget d’origine et
-au budget de test de 8. L’écart maximal est de `4,69 × 10⁻⁶` pour le bloc
-complet alimenté par le résidu de référence, et de `3,80 × 10⁻³` pour la
-chaîne des quatre blocs repartant des identifiants du prompt.
+au budget de test de 8. Le contrôle strict du bloc est complété par
+un contrôle enchaîné sur les traces avec et sans repacking.
 
 ## Disposition du tronc texte ISTA
 
@@ -125,6 +125,12 @@ chacun leur état récurrent ou leurs caches KV et d’indexeur.
 | Sortie sparse | `Q4_K`, `Q5_K`, `Q6_K` |
 | Expert routé, porte et montée | `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ1_M` |
 | Expert routé, descente | `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_S` |
+
+La tête de sortie applique le dernier mélange hyper-connexion BF16
+sans réinjection, puis projette sur 248 320 logits en Q6_K. Sur le
+résidu capturé, les logits sont identiques bit à bit. Sur le prompt
+court, le modèle complet reproduit les 32 identifiants gloutons de
+la référence avec et sans repacking.
 
 ## Sources
 

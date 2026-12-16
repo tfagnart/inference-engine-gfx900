@@ -56,7 +56,9 @@ Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [MODE]]`.
 Modes: `--all-logits`, `--embeddings`, `--layer0`, `--layer1`,
 `--layer1-serial`, `--layer2`, `--layer2-serial`, `--layer3-serial`,
 `--layer3-short-serial`, `--trunk-serial`, `--head-serial`,
-`--trunk-unpacked-serial`, `--head-unpacked-serial`.
+`--layer2-unpacked-serial`, `--layer3-unpacked-serial`,
+`--layer3-short-unpacked-serial`, `--trunk-unpacked-serial`,
+`--head-unpacked-serial`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -213,49 +215,50 @@ On the Debian CPU build the checker matched all 120 expert IDs. Across
 batched trace (`6.76e-5` RMS) and `8.95e-4` against the serial trace
 (`3.80e-5` RMS). Release and ASan/UBSan builds gave the same results.
 
-`--layer2` and `--layer2-serial` use the same 15-token prompt. Both capture
+The `--layer2` modes use the same 15-token prompt. They capture
 `layer1_out` as input to the third block (`blk.2`), its mixed attention and
 FFN inputs, the DeltaNet output and the input to its Q4_K output projection,
-the expert IDs and MoE output, and `layer2_out`. Generate both traces with
+the expert IDs and MoE output, and `layer2_out`. Generate the traces with
 the same CPU build:
 
 ```sh
 cmake --build "$project/build" --target gfx900-check-layer2
-for mode in layer2 layer2-serial; do
+for mode in layer2 layer2-serial layer2-unpacked-serial; do
     GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
         > "$mode.tsv" 2> "$mode.log"
 done
 ngram="${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
 "$project/build/gfx900-check-layer2" "$model" "$ngram" layer2-serial.tsv
 "$project/build/gfx900-check-layer2" "$model" "$ngram" layer2.tsv --batch
+"$project/build/gfx900-check-layer2" "$model" "$ngram" layer2-unpacked-serial.tsv
 ```
 
 The checker retains `5e-6` absolute plus `2e-6` relative for serial DeltaNet,
 the replayed Q4_K projection, MoE, and hyper-connection recombination with
 captured sublayer outputs. The 120 routed IDs matched exactly in each
-mode. On the serial trace, the Q4_K replay differs by at most `1.43e-6`;
-on the batch trace, by `2.38e-6`. At serial token index 13, feeding the
-engine's DeltaNet output to the FFN connection changes one Q8_0 activation
-code in the down projection and four scales at the up projection.
+mode. With CPU repacking enabled, the Q4_K replay differs by at most
+`1.43e-6` in serial and `2.38e-6` in batch. The unpacked trace exercises
+the same projection layout as the engine.
 
-The two `llama.cpp` traces differ by `3.94e-3` max and `2.28e-4` RMS at the
-third block's output, and by four expert IDs in rank order. The batch-only
-DeltaNet limit is `1.6e-3` and the whole block on captured residuals has a
-`5e-4` max limit. The chained checks apply fixture-specific limits:
+In the repacked oracle alone, the serial and batch traces differ by
+`3.94e-3` max and `2.28e-4` RMS at this block's output, and by four
+expert IDs in rank order. The batch-only DeltaNet limit is `1.6e-3`.
+For repacked traces, the isolated block's max limit is `5e-4`.
 
 | Oracle | Chained max | Chained RMS | Limits (max / RMS) |
 | --- | ---: | ---: | ---: |
-| Serial | `1.73e-3` | `7.44e-5` | `2e-3` / `1e-4` |
-| Batch | `3.94e-3` | `2.25e-4` | `4.1e-3` / `2.5e-4` |
+| Serial, unpacked | `0` | `0` | strict / `1e-6` |
+| Serial, repacked | `1.63e-2` | `5.47e-4` | `1.8e-2` / `6.5e-4` |
+| Batch, repacked | `1.70e-2` | `5.78e-4` | `1.8e-2` / `6.5e-4` |
 
-For `blk.3`, the two serial modes use FP16 caches and disable Flash Attention
+For `blk.3`, the serial modes use FP16 caches and disable Flash Attention
 to capture the causal selection as positions. The short mode temporarily
 overrides the reference indexer's budget to 8, exercising pool exclusion
 on the same prompt without changing the model files:
 
 ```sh
 cmake --build "$project/build" --target gfx900-check-sparse
-for mode in layer3-serial layer3-short-serial; do
+for mode in layer3-serial layer3-short-serial layer3-unpacked-serial layer3-short-unpacked-serial; do
     GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
         > "$mode.tsv" 2> "$mode.log"
     "$project/build/gfx900-check-sparse" "$model" "$mode.tsv" \
@@ -266,32 +269,20 @@ done
 In the short trace, token index 11 selects positions 0–7 and excludes the
 newly completed third pool. Token index 12 adds position 12 as the
 incomplete tail. The engine matches the selected positions for all 15
-tokens in both modes. The maximum absolute errors before gating and after
-the output projection are respectively `7.75e-7` / `4.17e-7` at budget
-2,048 and `7.15e-7` / `4.77e-7` at budget 8. The checker feeds captured
+tokens in both modes. The checker feeds captured
 inputs into the isolated attention, indexer and MoE, and replays both
 hyper-connections with the captured sublayer outputs. It also executes
 the complete sparse block on captured residuals. Pass the n-gram shard
 to check the four-block chain starting from prompt IDs.
 
-On both traces, the 120 routed IDs are exact on captured FFN inputs.
-The isolated MoE differs by at most `2.98e-8`, and recombining the
+The 120 routed IDs are exact on captured FFN inputs, and recombining
 captured sublayer outputs gives the exact residual. The full isolated
-block stays within `5e-6` absolute plus `2e-6` relative, the same limit
-used for primitive comparisons.
-
-| Indexer budget | Isolated max | Isolated RMS | Chained max | Chained RMS |
-| ---: | ---: | ---: | ---: | ---: |
-| 2,048 | `4.69e-6` | `1.87e-7` | `3.80e-3` | `2.058e-4` |
-| 8 | `4.69e-6` | `1.87e-7` | `3.80e-3` | `2.061e-4` |
-
-The incoming chained residual already differs by `1.73e-3` from the
-serial oracle. Replaying `blk.3` on that residual leaves the selected
-positions unchanged, but changes four ordered expert IDs at budget
-2,048 and six at budget 8. In both traces the maximum output error is
-at token index 3, before the first pool exclusion. The short serial
-fixtures use `4.1e-3` max and `2.5e-4` RMS limits for the chain. Exclusion
-at the native budget is covered separately below.
+block stays within `5e-6` absolute plus `2e-6` relative. The same strict
+threshold and a `1e-6` RMS limit apply to the unpacked four-block chain.
+Its maximum error is `5.96e-8` at both budgets.
+Against the repacked oracle, both budgets give `3.03e-2` max and about
+`9.94e-4` RMS for the chain (limits `3.3e-2` and `1.1e-3`).
+Exclusion at the native budget is covered separately below.
 
 `--trunk-serial` captures 15 tokens with FP16 caches and Flash Attention
 disabled. The comparison checks the residual after `blk.7` and `blk.39`
@@ -301,7 +292,7 @@ budget by repeating captured input rows through token 2,053. This last
 case checks pool exclusion and the tail; it does not use a long
 `llama.cpp` trace.
 
-The `--trunk-unpacked-serial` and `--head-unpacked-serial` variants set
+The `--*-unpacked-serial` variants set
 `llama_model_params.use_extra_bufts = false`. They keep the same GGUF,
 prompt and cache settings while disabling the x86 CPU weight repacking
 that the standalone engine does not use. The TSV marks the selected
@@ -330,8 +321,8 @@ by at most `3.81e-6` after using the pinned softmax and FP16 × FP32 dot.
 
 | Chained residual | Max error | RMS error | Fixture limits (max / RMS) |
 | --- | ---: | ---: | ---: |
-| `blk.7` | `0.03651` | `0.002133` | `0.04` / `0.0025` |
-| `blk.39` | `2.3612` | `0.22236` | `2.5` / `0.24` |
+| `blk.7` | `0.002083` | `0.0002252` | `0.0025` / `0.0003` |
+| `blk.39` | `2.7445` | `0.20915` | `2.9` / `0.23` |
 
 These are residual checks on one prompt. Quantization can amplify small
 arithmetic differences over many blocks; the residual result alone
@@ -343,9 +334,21 @@ the final hyper-connection output, all first-step logits, and the greedy
 token and top-two margin at each requested step:
 
 ```sh
-GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 32 --head-serial \
-    > head-serial.tsv 2> head-serial.log
+cmake --build "$project/build" --target gfx900-check-head
+for mode in head-serial head-unpacked-serial; do
+    GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 32 "--$mode" \
+        > "$mode.tsv" 2> "$mode.log"
+    "$project/build/gfx900-check-head" "$model" "$ngram" "$mode.tsv"
+done
 ```
+
+The BF16 mixer and all `248320` Q6_K logits are bit-exact on the
+captured residual in both modes. Starting from the five prompt IDs,
+the first-step max/RMS errors are `0.7824` / `0.1279` against the
+unpacked oracle and `0.8017` / `0.1542` against the repacked oracle
+(limits `0.95` / `0.17`). The engine feeds back its own token and
+matches all 32 greedy IDs in both modes. This fixture uses token IDs
+and does not test the chat template, OCR or other prompts.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

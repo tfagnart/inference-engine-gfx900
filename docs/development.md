@@ -27,8 +27,8 @@ nécessaires et garde son propre chemin d’exécution.
 | Troisième couche DeltaNet (`blk.2`) | Composants isolés et sortie des trois couches validés sur les traces batch et série, avec des seuils propres à chaque mode. |
 | Première attention Qwen Sparse (`blk.3`) | Composants isolés, bloc complet et chaîne des quatre couches validés sur les traces série au budget ISTA et au budget réduit. |
 | Tronc texte CPU | 40 couches hors MTP, formats GGUF vérifiés par rôle, résidus comparés en isolation puis enchaînés, et exclusion au budget natif vérifiée sur l’indexeur. |
-| Logits et décodage CPU | Comparer les 248 320 premiers logits, puis les identifiants générés en glouton sur plusieurs pas. |
-| Entrée image | Vérifier le projecteur Q8_0 face au BF16 sur des cas OCR. |
+| Logits et décodage CPU | Tête isolée exacte sur les 248 320 logits ; 32 identifiants gloutons reproduits depuis le prompt de référence. |
+| Entrée image | Valider le prétraitement et la projection, puis comparer le projecteur Q8_0 au BF16 sur des cas OCR. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
 ## Contrôles pour `blk.3`
