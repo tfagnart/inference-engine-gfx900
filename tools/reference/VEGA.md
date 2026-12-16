@@ -86,6 +86,29 @@ despite the request's top-level `enable_thinking: false`; these are preset
 baseline timings, not matched non-reasoning response timings. Strata had
 images disabled. Its results are not directly comparable to `llama-bench`.
 
+### Strata with reasoning off
+
+Run this baseline on Debian with the same preset running and its slot idle:
+
+```sh
+scratch=$(mktemp -d "$project/build/strata-vega.XXXXXXXX")
+python3 "$project/tools/reference/strata_baseline.py" "$scratch" | tee "$scratch/timings.log"
+```
+
+Strata AMD `22e949f14`, context 131,072, one slot, images disabled. The
+preset used `qwen4_mtp_mode: auto`, `qwen4_mtp_spec: 3`, and `drafting: off`
+(separate from MTP). With `reasoning_effort: "off"`, each request had 194
+uncached prompt tokens, 32 generated tokens, visible output and zero
+reasoning tokens.
+
+| Trial | Prefill (tok/s) | Decode (tok/s) | Drafts accepted | First visible text (s) |
+|---|---:|---:|---:|---:|
+| 1 | 63.4 | 37.5 | 10/23 | 3.094 |
+| 2 | 65.5 | 40.0 | 9/22 | 2.993 |
+| 3 | 64.8 | 40.7 | 10/26 | 3.025 |
+
+Raw API requests, SSE chunks, and timings: `build/strata-vega.JZeYYwaO/`.
+
 ## Isolated matrix multiplication
 
 `vega_matmul.cpp` compares pinned CPU and actual GPU `ggml_mul_mat`
@@ -123,12 +146,44 @@ LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 For IQ3_XXS at batch one, HIP's kernel uses Q8_1 activations
 ([`mmvq.cu` at the pinned revision][mmvq]); the CPU dot uses Q8_K.
 The two backends each missed the isolated limit on over 99% of this
-fixture's outputs. They are throughput references for now. Preserve
-the pinned CPU activation quantization in the standalone HIP kernel
-and recheck numerical parity before hooking it into the decoder.
+fixture's outputs. The standalone HIP kernel below preserves the pinned
+CPU activation quantization.
 
 Raw logs on Debian are under `build/vega-bench.hyRT3nJj/` (HIP and Vulkan
 benchmarks), `build/generate-check.jricCL1R/*-matmul.tsv` (isolated ops),
 and `build/strata-vega.XmqDi0sD/` (Strata).
+
+## Standalone HIP IQ3_XXS × Q8_K
+
+`hip_iq3_xxs.cpp` uses GGUF IQ3_XXS weights directly and uploads activations
+quantized to Q8_K by the pinned CPU library. Build from the project root
+with the variables defined above, then pause Strata to run the check:
+
+```sh
+"$sdk/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror \
+    --offload-arch=gfx900 --rocm-path="$sdk" -x hip \
+    -isystem "$llama/ggml/src" -c src/hip_iq3_xxs.hip -o hip_iq3_xxs.o
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -D__HIP_PLATFORM_AMD__ \
+    -Isrc -isystem "$llama/ggml/include" -isystem "$sdk/include" \
+    tools/reference/hip_iq3_xxs.cpp src/cpu_matvec.cpp src/gguf.cpp hip_iq3_xxs.o \
+    -L"$llama/build/bin" -L"$sdk/lib" -Wl,-rpath,"$llama/build/bin:$sdk/lib" \
+    -Wl,-rpath-link,"$sdk/lib" -lggml-cpu -lggml-base -lamdhip64 -o hip-iq3-xxs
+GGML_DISABLE_VULKAN=1 LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    ./hip-iq3-xxs "$weights"
+```
+
+All 36,864 output values passed `5e-6 + 2e-6 * abs(cpu)` on `gfx900`.
+For each tensor, the oracle used experts 0, 7 and 255 with a zero
+activation and three signed deterministic inputs. The error columns
+give the largest max and RMS across the three experts. Resident timings
+average queued launches with a final synchronization and exclude copies.
+
+| Tensor | Width × rows | Max | RMS | Resident (µs) |
+|---|---:|---:|---:|---:|
+| `blk.8.ffn_down_exps.weight` | 512 × 2048 | `1.19e-7` | `1.17e-8` | 62.22–65.03 |
+| `blk.13.ffn_gate_exps.weight` | 2048 × 512 | `4.77e-7` | `5.24e-8` | 35.32–35.34 |
+| `blk.13.ffn_up_exps.weight` | 2048 × 512 | `4.77e-7` | `5.87e-8` | 35.35–35.45 |
+
+Raw log: `build/hip-iq3-check.sy6RN1O3/parity.tsv`.
 
 [mmvq]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/ggml/src/ggml-cuda/mmvq.cu
