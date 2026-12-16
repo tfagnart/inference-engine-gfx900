@@ -100,11 +100,15 @@ scalaire garde la requête en F32 : le kernel ggml `FP16 × F32` reproduit
 exactement les scores du graphe sur un cas de test de 15 positions et
 16 têtes.
 
-L’indexeur et l’attention groupée CPU sont validés en isolation sur 15 tokens
-ISTA, avec le budget d’origine puis avec un budget de test de 8. Les positions
-retenues correspondent exactement et l’écart de la projection finale reste
-inférieur à `5 × 10⁻⁷`. Le bloc complet avec hyper-connexions et MoE reste à
-enchaîner au chemin texte.
+Ce bloc garde deux hyper-connexions, avant l’attention et avant le MoE.
+Dans le GGUF ISTA, ses trois projections d’experts routés sont `IQ2_S` ;
+les trois projections de l’expert partagé sont `Q8_0`.
+
+Sur 15 tokens ISTA, les positions de l’indexeur et les experts du MoE
+concordent exactement sur les entrées capturées, au budget d’origine et
+au budget de test de 8. L’écart maximal est de `4,69 × 10⁻⁶` pour le bloc
+complet alimenté par le résidu de référence, et de `3,80 × 10⁻³` pour la
+chaîne des quatre blocs repartant des identifiants du prompt.
 
 ## Sources
 

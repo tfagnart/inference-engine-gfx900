@@ -249,7 +249,7 @@ DeltaNet limit is `1.6e-3` and the whole block on captured residuals has a
 
 For `blk.3`, the two serial modes use FP16 caches and disable Flash Attention
 to capture the causal selection as positions. The short mode temporarily
-overrides the reference indexer's budget to 8, exercising pool eviction
+overrides the reference indexer's budget to 8, exercising pool exclusion
 on the same prompt without changing the model files:
 
 ```sh
@@ -257,7 +257,8 @@ cmake --build "$project/build" --target gfx900-check-sparse
 for mode in layer3-serial layer3-short-serial; do
     GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
         > "$mode.tsv" 2> "$mode.log"
-    "$project/build/gfx900-check-sparse" "$model" "$mode.tsv"
+    "$project/build/gfx900-check-sparse" "$model" "$mode.tsv" \
+        "${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
 done
 ```
 
@@ -266,8 +267,30 @@ newly completed third pool. Token index 12 adds position 12 as the
 incomplete tail. The engine matches the selected positions for all 15
 tokens in both modes. The maximum absolute errors before gating and after
 the output projection are respectively `7.75e-7` / `4.17e-7` at budget
-2,048 and `7.15e-7` / `4.77e-7` at budget 8. The check feeds captured
-attention inputs into isolated CPU components.
+2,048 and `7.15e-7` / `4.77e-7` at budget 8. The checker feeds captured
+inputs into the isolated attention, indexer and MoE, and replays both
+hyper-connections with the captured sublayer outputs. It also executes
+the complete sparse block on captured residuals. Pass the n-gram shard
+to check the four-block chain starting from prompt IDs.
+
+On both traces, the 120 routed IDs are exact on captured FFN inputs.
+The isolated MoE differs by at most `2.98e-8`, and recombining the
+captured sublayer outputs gives the exact residual. The full isolated
+block stays within `5e-6` absolute plus `2e-6` relative, the same limit
+used for primitive comparisons.
+
+| Indexer budget | Isolated max | Isolated RMS | Chained max | Chained RMS |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | `4.69e-6` | `1.87e-7` | `3.80e-3` | `2.058e-4` |
+| 8 | `4.69e-6` | `1.87e-7` | `3.80e-3` | `2.061e-4` |
+
+The incoming chained residual already differs by `1.73e-3` from the
+serial oracle. Replaying `blk.3` on that residual leaves the selected
+positions unchanged, but changes four ordered expert IDs at budget
+2,048 and six at budget 8. In both traces the maximum output error is
+at token index 3, before the first pool exclusion. The short serial
+fixtures use `4.1e-3` max and `2.5e-4` RMS limits for the chain. Exclusion
+at the native budget on a longer sequence remains untested.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
