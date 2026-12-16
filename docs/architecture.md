@@ -148,6 +148,12 @@ F32. Les deux sorties sont additionnées avant le biais. Chaque groupe
 grille apprise 48×48 est interpolée en bilinéaire avec coins alignés,
 puis rangée dans le même ordre avant son addition aux patches.
 
+Chaque bloc applique une LayerNorm avant l’attention bidirectionnelle
+et avant le FFN GELU. L’attention pose le RoPE vision sur Q et K
+avec 16 têtes de largeur 72 et des coordonnées `(y, x, y, x)` dans
+l’ordre des patches. Les deux sous-couches réinjectent leur sortie
+dans le résidu. Le contrôle CPU utilise le chemin sans flash attention.
+
 Le [projecteur BF16 ISTA][vision-bf16] est la référence OCR ;
 son SHA‑256 est `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a`.
 Le projecteur Q8_0 garde les poids des patches et les biais en F32,

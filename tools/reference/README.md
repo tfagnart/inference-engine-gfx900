@@ -425,6 +425,30 @@ Each comparison covers 3,138,048 values per projector across the five
 inputs. Misaligned, truncated and overflowing RGB dimensions and a
 wrong-sized patch buffer are rejected. Strata stayed active.
 
+## First vision encoder block
+
+Use the same verifier with `--block` to capture `layer_out-0` and its
+checkpoints for `96×96`, `80×112`, and `452×137`:
+
+```sh
+for type in Q8_0 BF16; do
+    GGML_DISABLE_VULKAN=1 "$project/build/gfx900-check-vision-patch" \
+        "$project/models/mmproj-Qwen4-35B-A3B-$type.gguf" --block
+done
+```
+
+The verifier requires exact RoPE position IDs in the four `(y, x, y, x)`
+planes. It compares `ln1-0`, both rotated projections, `attn_out-0`,
+`ffn_out-0`, and `layer_out-0` using the captured `inp_pos_emb`. The last
+comparison starts from the engine's own preprocessed and projected
+patches. The floating-point bound is `5e-6 + 2e-6 * abs(reference)`.
+
+On the Debian Ryzen 5600X, all 1,168 position IDs match exactly and the
+max and RMS errors are zero at every checkpoint, including the block
+chained after patch projection. Each float checkpoint covers 336,384
+values across the three inputs. Both Q8_0 and BF16 pass in Release and
+ASan/UBSan, along with the patch-only regression.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;

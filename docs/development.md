@@ -30,7 +30,8 @@ nécessaires et garde son propre chemin d’exécution.
 | Logits et décodage CPU | Tête isolée exacte sur les 248 320 logits ; 32 identifiants gloutons reproduits depuis le prompt de référence. |
 | Prétraitement image | Dimensions et pixels normalisés identiques à `mtmd` sur six cas, pour les projecteurs Q8_0 et BF16. |
 | Patches et positions vision | `patch_bias` et `inp_pos_emb` identiques à `mtmd` sur cinq cas et les deux projecteurs, grille native 48×48 comprise. |
-| Encodeur et projection vision | Valider un bloc isolé (normes, QKV, RoPE vision, attention, FFN), puis les 27 blocs enchaînés et la projection 2×2 vers la largeur texte. |
+| Premier bloc vision | Positions exactes et erreurs maximale et RMS nulles à chaque point de contrôle, en isolation et après les patches, sur Q8_0 et BF16. |
+| Encodeur et projection vision | Valider les 27 blocs enchaînés, la dernière normalisation et la projection 2×2 vers la largeur texte. |
 | Insertion image et OCR | Vérifier les coordonnées IM-RoPE, les indices de cache et l’historique PLE, puis mesurer l’OCR Q8_0 et BF16 sur les mêmes images. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
