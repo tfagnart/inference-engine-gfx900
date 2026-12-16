@@ -350,6 +350,35 @@ unpacked oracle and `0.8017` / `0.1542` against the repacked oracle
 matches all 32 greedy IDs in both modes. This fixture uses token IDs
 and does not test the chat template, OCR or other prompts.
 
+## Vision preprocessing
+
+The verifier links `libmtmd` only as an oracle. The engine's
+`gfx900-vision` library performs RGB preprocessing without `libmtmd`
+or `libllama`:
+
+```sh
+cmake --build "$project/build" --target gfx900-vision
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+    -I"$project/src" -isystem "$llama/include" -isystem "$llama/ggml/include" \
+    -isystem "$llama/tools/mtmd" -isystem "$llama/common" -isystem "$llama/src" \
+    "$project/tools/reference/vision_preprocess.cpp" \
+    "$project/build/libgfx900-vision.a" "$project/build/libgfx900-gguf.a" \
+    -L"$llama/build/bin" -Wl,-rpath,"$llama/build/bin" -lmtmd -lggml-base \
+    -o "$project/build/gfx900-check-vision-image"
+for type in Q8_0 BF16; do
+    "$project/build/gfx900-check-vision-image" "$project/models/mmproj-Qwen4-35B-A3B-$type.gguf"
+done
+```
+
+In Release and ASan/UBSan, both projectors match the pinned processor
+exactly in dimensions and normalized channels on six inputs. These
+cover no resize, half-even alignment, minimum-area upscaling and
+maximum-area downscaling. The non-square `452×137` input yields
+`448×128`. In a separate Pillow 13 comparison, all RGB channels match
+for `80×112`; the pinned processor and Pillow differ by at most one
+8-bit value per channel for `452×137`. The pinned processor is the
+engine's reference.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;

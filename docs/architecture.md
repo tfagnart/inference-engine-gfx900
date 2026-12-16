@@ -132,9 +132,26 @@ résidu capturé, les logits sont identiques bit à bit. Sur le prompt
 court, le modèle complet reproduit les 32 identifiants gloutons de
 la référence avec et sans repacking.
 
+## Entrée image
+
+Les deux projecteurs ont la même architecture `qwen3vl_merger` :
+27 blocs vision de largeur 1 152, 16 têtes, patches de 16×16, fusion
+spatiale 2×2 et sortie de largeur 2 048. Les images RGB sont
+redimensionnées sur une grille de multiples de 32, par bicubique
+avec antirepliement, puis normalisées avec la moyenne et l’écart type
+du GGUF (`0,5` sur chaque canal dans les deux fichiers).
+
+Le [projecteur BF16 ISTA][vision-bf16] est la référence OCR ;
+son SHA‑256 est `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a`.
+Le projecteur Q8_0 garde les poids des patches et les biais en F32,
+les projections de descente FFN en FP16 et les autres grandes
+projections en Q8_0.
+
 ## Sources
 
 - [Format GGUF v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) et [identifiants de types ggml](https://github.com/ggml-org/llama.cpp/blob/ad4b0a3092d6ceec471ec6c973adbba817380351/ggml/include/ggml.h).
 - [Fiche du modèle Qwen](https://huggingface.co/Qwen/Qwen4-35B-A3B) et [publication des poids quantifiés ISTA](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF).
 - [Implémentation de référence Qwen4 dans llama.cpp](https://github.com/ggml-org/llama.cpp/blob/ad4b0a3092d6ceec471ec6c973adbba817380351/src/models/qwen4exp.cpp), figée au commit du checkout Debian.
 - [Accès mémoire GCN](https://gpuopen.com/learn/gcn-memory-coalescing/) et [guide de performance HIP](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/performance_guidelines.html).
+
+[vision-bf16]: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/6a7eea27f3085e7e74834fc20e4267ef8665f4db/mmproj-Qwen4-35B-A3B-BF16.gguf

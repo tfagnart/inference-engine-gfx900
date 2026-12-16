@@ -10,6 +10,9 @@ Placer ces fichiers dans `models/` :
 - `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf` — table n-gram ISTA Q8_0.
 - `mmproj-Qwen4-35B-A3B-Q8_0.gguf` — projecteur vision Q8_0.
 
+Le projecteur `mmproj-Qwen4-35B-A3B-BF16.gguf` sert de référence pour les
+contrôles OCR ; il n’est pas requis pour le chemin d’exécution Q8_0.
+
 ## Chaîne de compilation
 
 G++ et CMake pour le code C++, SDK HIP compatible `gfx900` pour les kernels de la Vega. Vulkan/RADV sert de référence pour les mesures sur la même carte.

@@ -28,7 +28,8 @@ nécessaires et garde son propre chemin d’exécution.
 | Première attention Qwen Sparse (`blk.3`) | Composants isolés, bloc complet et chaîne des quatre couches validés sur les traces série au budget ISTA et au budget réduit. |
 | Tronc texte CPU | 40 couches hors MTP, formats GGUF vérifiés par rôle, résidus comparés en isolation puis enchaînés, et exclusion au budget natif vérifiée sur l’indexeur. |
 | Logits et décodage CPU | Tête isolée exacte sur les 248 320 logits ; 32 identifiants gloutons reproduits depuis le prompt de référence. |
-| Entrée image | Valider le prétraitement et la projection, puis comparer le projecteur Q8_0 au BF16 sur des cas OCR. |
+| Prétraitement image | Dimensions et pixels normalisés identiques à `mtmd` sur six cas, pour les projecteurs Q8_0 et BF16. |
+| Encodeur et entrée image | Valider les patches, l’encodeur et la projection, intégrer les positions image, puis comparer la qualité OCR Q8_0 au BF16. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
 
 ## Contrôles pour `blk.3`

@@ -15,6 +15,9 @@ add_library(gfx900-embeddings STATIC src/ngram.cpp src/token_embedding.cpp)
 target_link_libraries(gfx900-embeddings PUBLIC gfx900-gguf)
 target_compile_options(gfx900-embeddings PRIVATE -mf16c)
 
+add_library(gfx900-vision STATIC src/vision_image.cpp)
+target_link_libraries(gfx900-vision PUBLIC gfx900-gguf)
+
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 if(GFX900_LLAMA_CPP)
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
