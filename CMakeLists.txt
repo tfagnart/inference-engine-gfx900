@@ -62,6 +62,9 @@ if(BUILD_TESTING)
         add_executable(gfx900-check-mixed-sparse tests/reference_mixed_sparse.cpp)
         target_link_libraries(gfx900-check-mixed-sparse PRIVATE gfx900-text)
 
+        add_executable(gfx900-check-mixed tests/reference_mixed.cpp)
+        target_link_libraries(gfx900-check-mixed PRIVATE gfx900-text gfx900-vision)
+
         add_executable(gfx900-check-trunk tests/reference_trunk.cpp)
         target_link_libraries(gfx900-check-trunk PRIVATE gfx900-text)
 

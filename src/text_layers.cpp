@@ -1,12 +1,18 @@
 #include "text_layers.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace gfx900 {
 namespace {
+
+// The merged-image token hashed for every image row; validated against weights metadata.
+constexpr std::uint32_t image_token = 248056;
 
 // Trunk layout metadata; block 40 is the excluded MTP layer, so the arrays span 41 entries.
 void require_trunk_layout(const GgufFile& weights) {
@@ -72,19 +78,25 @@ TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std
 TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std::size_t top_k_override,
                        std::size_t layer_count)
     : embedding_(weights), ngram_(weights, ngram_shard), layers_(build_layers(weights, top_k_override, layer_count)),
-      ple_(weights) {}
+      ple_(weights), image_token_id_(weights.metadata_unsigned("qwen4exp.ple.image_token_id").value_or(0)) {}
 
-ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_out) {
+ResidualStreams TextLayers::advance(std::span<const float, model_width> input, std::uint32_t token,
+                                   const RopePosition* rope_position, ResidualStreams* layer1_out) {
     std::array<float, model_width> values;
-    embedding_.read(token, values);
-    auto residual = initial_residual(values);
     ngram_.gather(ngram_.rows(token, std::span(previous_).last(previous_count_)), values);
+    auto residual = initial_residual(input);
 
     for (std::size_t i = 0; i < layers_.size(); ++i) {
         if (i == 1) {
             ple_.step(values, residual);
         }
-        std::visit([&residual](auto& layer) { layer.step(residual); }, layers_[i]);
+        std::visit([&residual, rope_position](auto& layer) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(layer)>, SparseLayer>) {
+                layer.step(residual, rope_position);
+            } else {
+                layer.step(residual);
+            }
+        }, layers_[i]);
         if (i == 1 && layer1_out) {
             *layer1_out = residual;
         }
@@ -93,6 +105,58 @@ ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_ou
     previous_[0] = previous_[1];
     previous_[1] = token;
     previous_count_ = std::min(previous_count_ + 1, previous_.size());
+    return residual;
+}
+
+ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_out) {
+    RopePosition rope{};
+    if (multimodal_) {
+        if (!std::in_range<std::int32_t>(position_)) {
+            throw std::out_of_range("compact text position exceeds int32");
+        }
+        const auto p = static_cast<std::int32_t>(position_);
+        rope = {p, p, p, 0};
+    }
+    std::array<float, model_width> values;
+    embedding_.read(token, values);
+    const auto residual = advance(values, token, multimodal_ ? &rope : nullptr, layer1_out);
+    ++position_;
+    return residual;
+}
+
+ResidualStreams TextLayers::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny) {
+    if (image_token_id_ != image_token) {
+        throw std::runtime_error("unexpected Qwen4 PLE image token metadata");
+    }
+    if (nx == 0 || ny == 0) {
+        throw std::invalid_argument("image grid must be positive");
+    }
+    if (projected.size() % model_width != 0) {
+        throw std::invalid_argument("projected rows must be model_width wide");
+    }
+    const std::size_t rows = projected.size() / model_width;
+    if (nx > rows / ny || nx * ny != rows) {
+        throw std::invalid_argument("projected row count must equal nx * ny");
+    }
+    if (std::ranges::any_of(projected, [](float value) { return !std::isfinite(value); })) {
+        throw std::invalid_argument("projected image rows must be finite");
+    }
+    constexpr std::size_t int32_max = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    const std::size_t base = position_;
+    const std::size_t span = std::max(nx, ny);
+    if (base > int32_max || span > int32_max - base) {
+        throw std::invalid_argument("compact image positions exceed int32");
+    }
+
+    ResidualStreams residual{};
+    for (std::size_t i = 0; i < rows; ++i) {
+        const RopePosition rope{static_cast<std::int32_t>(base), static_cast<std::int32_t>(base + i / nx),
+                                static_cast<std::int32_t>(base + i % nx), 0};
+        residual = advance(std::span<const float, model_width>(projected.data() + i * model_width, model_width),
+                           image_token, &rope, nullptr);
+    }
+    position_ = base + span;
+    multimodal_ = true;
     return residual;
 }
 

@@ -91,9 +91,10 @@ Comparer les positions retenues plutôt que l’ordre renvoyé par le top-k.
 L’attention a 16 têtes de requête et 2 de clé/valeur, de dimension 256.
 Chaque tête de requête a sa propre porte sigmoïde, appliquée avant la
 projection de sortie. L’IM-RoPE tourne 64 dimensions avec une base de
-10 000 000 et des sections `[11, 11, 10, 0]`. Pour du texte, les quatre
-coordonnées sont égales : la rotation se réduit au couplage NeoX sur les
-64 premières dimensions. Une comparaison au kernel CPU de ggml sur
+10 000 000 et des sections `[11, 11, 10, 0]`. Pour du texte, les trois
+coordonnées utilisées sont égales ; le quatrième plan n’est pas utilisé.
+La rotation se réduit au couplage NeoX sur les 64 premières dimensions.
+Une comparaison au kernel CPU de ggml sur
 16 têtes et quatre positions (de 0 à 65 535) donne `1,19 × 10⁻⁷` d’écart
 maximal. La configuration CPU de référence stocke les K/V et les clés
 d’indexeur en FP16. En attention CPU sans Flash Attention, le produit
@@ -158,6 +159,14 @@ Après les 27 blocs, une dernière LayerNorm agit sur chaque patch.
 La projection regroupe les quatre patches de chaque cellule 2×2
 en un vecteur de largeur 4 608 et applique `mm.0`, GELU, puis `mm.2`.
 Elle livre un vecteur de largeur 2 048 par cellule pour le tronc texte.
+
+Chaque vecteur remplace l’embedding de texte dans les quatre branches
+résiduelles. Les cellules image passent dans l’ordre des lignes, avec
+`248056` comme identifiant pour le PLE. Pour une grille fusionnée `nx×ny`,
+la cellule `i` reçoit les coordonnées `[base, base+i/nx, base+i%nx, 0]`
+et le texte reprend à `base+max(nx,ny)`. Les caches et les pools sparse
+suivent l’ordre des cellules même si plusieurs cellules partagent la
+même position temporelle.
 
 Le [projecteur BF16 ISTA][vision-bf16] est la référence OCR ;
 son SHA‑256 est `93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a`.

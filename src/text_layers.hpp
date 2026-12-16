@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -27,13 +29,25 @@ public:
 
     ResidualStreams step(std::uint32_t token, ResidualStreams* layer1_out = nullptr);
 
+    // Feeds one row-major merged image (nx * ny rows of model_width floats) as image-token cells
+    // at compact positions [base, base + i/nx, base + i%nx, 0]; returns the last row's residual.
+    // Text steps after it resume at base + max(nx, ny) with explicit IM-RoPE positions.
+    ResidualStreams step_image(std::span<const float> projected, std::size_t nx, std::size_t ny);
+
 private:
+    // One cell through every layer; rope_position only reaches sparse layers.
+    ResidualStreams advance(std::span<const float, model_width> input, std::uint32_t token,
+                            const RopePosition* rope_position, ResidualStreams* layer1_out);
+
     TokenEmbedding embedding_;
     Ngram ngram_;
     std::vector<std::variant<LinearLayer, SparseLayer>> layers_;
     Ple ple_;
+    std::uint64_t image_token_id_;
     std::array<std::uint32_t, 2> previous_{};
     std::size_t previous_count_ = 0;
+    std::size_t position_ = 0;
+    bool multimodal_ = false;
 };
 
 } // namespace gfx900

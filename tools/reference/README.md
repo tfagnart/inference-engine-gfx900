@@ -563,6 +563,40 @@ retains its strict tolerance. In the wider fixture, replacing every RoPE
 position with the cell index changes 18 selections; rotating only pooled
 keys at their last member instead of their first changes four selections.
 
+To feed the image through the engine from RGB8, use the native-budget
+fixture and the projector it was captured with:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-mixed
+ngram="${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
+GGML_DISABLE_VULKAN=1 "$project/build/gfx900-check-mixed" "$model" "$ngram" "$projector" native.tsv
+```
+
+The checker verifies the exact projected rows and PLE row IDs, then runs
+the four-block trunk on the mixed prompt. It also exercises the full
+`TextModel` image entry point and compares all final suffix logits and
+the greedy ID. Use the same command with a BF16 capture and projector
+to verify that path independently.
+
+On Debian, Release and ASan/UBSan give identical results. For each
+projector, all 16,384 projected float values and 272 PLE IDs are exact.
+The four-block check keeps the strict limit on the five text prefix
+cells. The last image row and four text suffix cells use a chained
+bound of `0.006` max and `0.0004` RMS. The full suffix logits are
+checked at `3.3` max and `0.61` RMS, with greedy ID `1061` exactly
+matched for both projectors:
+
+| Projector | `blk.3` max / RMS | Final logits max / RMS |
+| --- | ---: | ---: |
+| Q8_0 | `0.00399` / `0.000285` | `2.814` / `0.534` |
+| BF16 | `0.00465` / `0.000293` | `2.913` / `0.545` |
+
+These are fixture bounds for the serial engine versus the batched-image
+oracle. In the oracle alone, enabling weight repacking (`--repacked`)
+changes the logits by `3.167` max / `0.550` RMS for Q8_0 and `3.641`
+max / `0.709` RMS for BF16, with the same greedy ID. The text-only
+five-token regression still matches all 32 greedy IDs in both builds.
+
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].
 Qwen's reference chat tokenizer distinguishes control IDs from literal text;

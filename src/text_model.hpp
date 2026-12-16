@@ -20,6 +20,11 @@ public:
     // span must hold vocab_size values and receives the logits for that token.
     void step(std::uint32_t token, std::span<float> logits = {});
 
+    // Feeds one row-major merged image (nx * ny rows of 2048 floats). A nonempty logits
+    // span must hold vocab_size values and receives the logits for the last image row.
+    void step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
+                    std::span<float> logits = {});
+
     std::size_t vocab_size() const noexcept {
         return vocab;
     }

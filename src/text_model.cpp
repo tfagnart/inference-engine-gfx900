@@ -21,4 +21,15 @@ void TextModel::step(std::uint32_t token, std::span<float> logits) {
     }
 }
 
+void TextModel::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
+                           std::span<float> logits) {
+    if (!logits.empty() && logits.size() != vocab) {
+        throw std::invalid_argument("logit span must hold the full vocabulary");
+    }
+    const auto residual = layers_.step_image(projected, nx, ny);
+    if (!logits.empty()) {
+        head_.project(head_.mix(residual), logits);
+    }
+}
+
 } // namespace gfx900

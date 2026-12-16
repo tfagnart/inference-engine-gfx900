@@ -129,7 +129,7 @@ void write_trace(const Capture& cap, std::size_t& cell, const float* image = nul
     }
 }
 
-void run(const char* weights, const char* projector, bool short_budget, ImageShape image) {
+void run(const char* weights, const char* projector, bool short_budget, ImageShape image, bool repacked) {
     const int budget = short_budget ? 8 : 2048;
     const int image_rows = image.nx * image.ny;
     std::array<llama_model_kv_override, 2> overrides{};
@@ -144,7 +144,7 @@ void run(const char* weights, const char* projector, bool short_budget, ImageSha
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.lazy_mode = LLAMA_LAZY_MODE_ON;
     mp.load_mtp = false;
-    mp.use_extra_bufts = false;
+    mp.use_extra_bufts = repacked;
     if (short_budget) mp.kv_overrides = overrides.data();
     const std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(weights, mp), llama_model_free);
@@ -193,7 +193,8 @@ void run(const char* weights, const char* projector, bool short_budget, ImageSha
         llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
     if (!batch) throw std::runtime_error("cannot allocate text batch");
     std::cout << std::setprecision(std::numeric_limits<float>::max_digits10)
-              << "schema\tqwen4-mixed-v1\nbudget\t" << budget << '\n';
+              << "schema\tqwen4-mixed-v1\nbudget\t" << budget
+              << "\ncpu_repack\t" << (repacked ? "enabled" : "disabled") << '\n';
     std::size_t cell = 0;
     llama_pos position = 0;
     for (std::size_t c = 0; c < 3; ++c) {
@@ -260,15 +261,15 @@ void run(const char* weights, const char* projector, bool short_budget, ImageSha
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 4 ? argv[3] : "";
-    if (argc < 3 || argc > 4 || (argc == 4 && mode != "--short" && mode != "--wide-short")) {
-        std::cerr << "usage: gfx900-reference-mixed FIRST_SHARD.gguf PROJECTOR.gguf [--short | --wide-short]\n";
+    if (argc < 3 || argc > 4 || (argc == 4 && mode != "--short" && mode != "--wide-short" && mode != "--repacked")) {
+        std::cerr << "usage: gfx900-reference-mixed FIRST_SHARD.gguf PROJECTOR.gguf [--short | --wide-short | --repacked]\n";
         return 2;
     }
     llama_backend_init();
     int status = 0;
     try {
         const auto image = mode == "--wide-short" ? ImageShape{452, 137, 14, 4} : ImageShape{80, 112, 2, 4};
-        run(argv[1], argv[2], argc == 4, image);
+        run(argv[1], argv[2], mode == "--short" || mode == "--wide-short", image, mode == "--repacked");
     } catch (const std::exception& error) {
         std::cerr << "mixed reference: " << error.what() << '\n';
         status = 1;
