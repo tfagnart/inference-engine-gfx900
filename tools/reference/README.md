@@ -54,7 +54,8 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
 
 Usage: `qwen4-reference FIRST_SHARD.gguf [STEPS [MODE]]`.
 Modes: `--all-logits`, `--embeddings`, `--layer0`, `--layer1`,
-`--layer1-serial`, `--layer2`, `--layer2-serial`.
+`--layer1-serial`, `--layer2`, `--layer2-serial`, `--layer3-serial`,
+`--layer3-short-serial`.
 The default is one greedy step; `STEPS` accepts 1–32. The tool uses one sequence,
 six CPU threads, a 256-token context, mmap, and lazy PLE. It makes no warm-up
 request and does not use MTP or speculative decoding. `GGML_DISABLE_VULKAN=1`
@@ -213,15 +214,60 @@ batched trace (`6.76e-5` RMS) and `8.95e-4` against the serial trace
 
 `--layer2` and `--layer2-serial` use the same 15-token prompt. Both capture
 `layer1_out` as input to the third block (`blk.2`), its mixed attention and
-FFN inputs, the DeltaNet output, the expert IDs and MoE output, and `layer2_out`.
-Generate both traces with the same CPU build:
+FFN inputs, the DeltaNet output and the input to its Q4_K output projection,
+the expert IDs and MoE output, and `layer2_out`. Generate both traces with
+the same CPU build:
 
 ```sh
+cmake --build "$project/build" --target gfx900-check-layer2
 for mode in layer2 layer2-serial; do
     GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
         > "$mode.tsv" 2> "$mode.log"
 done
+ngram="${model%-00001-of-00002.gguf}-00002-of-00002.gguf"
+"$project/build/gfx900-check-layer2" "$model" "$ngram" layer2-serial.tsv
+"$project/build/gfx900-check-layer2" "$model" "$ngram" layer2.tsv --batch
 ```
+
+The checker retains `5e-6` absolute plus `2e-6` relative for serial DeltaNet,
+the replayed Q4_K projection, MoE, and hyper-connection recombination with
+captured sublayer outputs. The 120 routed IDs matched exactly in each
+mode. On the serial trace, the Q4_K replay differs by at most `1.43e-6`;
+on the batch trace, by `2.38e-6`. At serial token index 13, feeding the
+engine's DeltaNet output to the FFN connection changes one Q8_0 activation
+code in the down projection and four scales at the up projection.
+
+The two `llama.cpp` traces differ by `3.94e-3` max and `2.28e-4` RMS at the
+third block's output, and by four expert IDs in rank order. The batch-only
+DeltaNet limit is `1.6e-3` and the whole block on captured residuals has a
+`5e-4` max limit. The chained checks apply fixture-specific limits:
+
+| Oracle | Chained max | Chained RMS | Limits (max / RMS) |
+| --- | ---: | ---: | ---: |
+| Serial | `1.73e-3` | `7.44e-5` | `2e-3` / `1e-4` |
+| Batch | `3.94e-3` | `2.25e-4` | `4.1e-3` / `2.5e-4` |
+
+For `blk.3`, the two serial modes use FP16 caches and disable Flash Attention
+to capture the causal selection as positions. The short mode temporarily
+overrides the reference indexer's budget to 8, exercising pool eviction
+on the same prompt without changing the model files:
+
+```sh
+cmake --build "$project/build" --target gfx900-check-sparse
+for mode in layer3-serial layer3-short-serial; do
+    GGML_DISABLE_VULKAN=1 LC_ALL=C ./qwen4-reference "$model" 1 "--$mode" \
+        > "$mode.tsv" 2> "$mode.log"
+    "$project/build/gfx900-check-sparse" "$model" "$mode.tsv"
+done
+```
+
+In the short trace, token index 11 selects positions 0–7 and excludes the
+newly completed third pool. Token index 12 adds position 12 as the
+incomplete tail. The engine matches the selected positions for all 15
+tokens in both modes. The maximum absolute errors before gating and after
+the output projection are respectively `7.75e-7` / `4.17e-7` at budget
+2,048 and `7.15e-7` / `4.77e-7` at budget 8. The check feeds captured
+attention inputs into isolated CPU components.
 
 Sources: [Qwen model card][qwen], [Qwen tokenizer notes][tokenizer],
 [ggml Qwen4 support][qwen4], and the pinned [llama.cpp C API][api].

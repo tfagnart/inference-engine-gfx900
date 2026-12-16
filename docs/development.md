@@ -25,8 +25,27 @@ nécessaires et garde son propre chemin d’exécution.
 | Jalon | Condition de validation |
 | --- | --- |
 | Embeddings, PLE et deux premières couches | Traces ISTA sur les entrées, la convolution et la sortie des deux couches. Validé au commit `138e952`. |
-| Troisième couche DeltaNet (`blk.2`) | Composants isolés et sortie des trois couches sur le même prompt, face aux traces batch et série. |
-| Première attention Qwen Sparse (`blk.3`) | RoPE, cache KV et indexeur ; contrôler les positions sélectionnées et la sortie avant/après le seuil du top-k. |
+| Troisième couche DeltaNet (`blk.2`) | Composants isolés et sortie des trois couches validés sur les traces batch et série, avec des seuils propres à chaque mode. |
+| Première attention Qwen Sparse (`blk.3`) | Indexeur et attention isolés validés au budget ISTA et au budget réduit ; bloc complet et enchaînement à vérifier. |
 | Tronc texte complet | Logits du premier token, puis plusieurs pas de génération gloutonne. |
 | Entrée image | Vérifier le projecteur Q8_0 face au BF16 sur des cas OCR. |
 | Exécution Vega | Comparer HIP, Vulkan et Strata : préremplissage, génération et image séparés, à froid et à chaud. |
+
+## Contrôles pour `blk.3`
+
+Le générateur de trace et l’indexeur peuvent avancer pendant le diagnostic de
+`blk.2` : le contrôle isolé alimente `blk.3` avec son entrée capturée dans
+`llama.cpp`. Le contrôle du tronc enchaîné reste un jalon distinct.
+
+- **Positions retenues :** avec le budget ISTA, le prompt court doit garder
+  tout le préfixe causal. Avec un budget de test de 8, vérifier aussi les
+  positions exclues au 12ᵉ token et le retour de la queue incomplète au
+  token suivant. Comparer les ensembles, sans tenir compte de l’ordre du
+  top-k.
+- **Sortie d’attention :** comparer les projections de l’indexeur, la
+  sortie avant la porte puis la projection finale. Donner à l’implémentation
+  les mêmes entrées et le même ordre de tokens que la référence pour
+  exercer les écritures successives dans le cache.
+- **Bloc intégré :** comparer les experts et le résidu après l’attention et
+  le MoE. Isoler cet écart des effets transmis par les trois couches
+  précédentes.

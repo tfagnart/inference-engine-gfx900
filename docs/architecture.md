@@ -60,6 +60,14 @@ référence. L’écart absolu maximal en sortie des deux couches est de
 la référence token par token. Entre ses deux modes, `llama.cpp` présente
 lui-même un écart maximal de `8,44 × 10⁻⁴` sur cette sortie.
 
+`blk.2` réutilise le même chemin DeltaNet et MoE, avec son propre état
+récurrent, des projections Q4_K et des experts IQ2_XXS/IQ2_XS. Le
+[contrôle CPU](../tools/reference/README.md) mesure les écarts séparément :
+`1,73 × 10⁻³` au maximum en sortie des trois couches face à l’oracle
+série, tandis que le rejeu de la projection Q4_K seule reste à
+`1,43 × 10⁻⁶`. Les hyper-connexions donnent une sortie identique avec les
+sorties DeltaNet et MoE de l’oracle.
+
 Les limites de la première comparaison sont les mêmes identifiants de tokens, les mêmes poids, une seule séquence et une trace des logits avant échantillonnage. La correction du chemin récurrent se mesure sur plusieurs pas, pas seulement sur le premier token. Les mesures sur la Vega séparent préremplissage et génération et distinguent les pages froides et déjà mises en cache.
 
 ## Référence pour la première attention sparse (`blk.3`)
@@ -82,8 +90,21 @@ Comparer les positions retenues plutôt que l’ordre renvoyé par le top-k.
 L’attention a 16 têtes de requête et 2 de clé/valeur, de dimension 256.
 Chaque tête de requête a sa propre porte sigmoïde, appliquée avant la
 projection de sortie. L’IM-RoPE tourne 64 dimensions avec une base de
-10 000 000 et des sections `[11, 11, 10, 0]`. La configuration CPU de
-référence stocke les K/V et les clés d’indexeur en FP16.
+10 000 000 et des sections `[11, 11, 10, 0]`. Pour du texte, les quatre
+coordonnées sont égales : la rotation se réduit au couplage NeoX sur les
+64 premières dimensions. Une comparaison au kernel CPU de ggml sur
+16 têtes et quatre positions (de 0 à 65 535) donne `1,19 × 10⁻⁷` d’écart
+maximal. La configuration CPU de référence stocke les K/V et les clés
+d’indexeur en FP16. En attention CPU sans Flash Attention, le produit
+scalaire garde la requête en F32 : le kernel ggml `FP16 × F32` reproduit
+exactement les scores du graphe sur un cas de test de 15 positions et
+16 têtes.
+
+L’indexeur et l’attention groupée CPU sont validés en isolation sur 15 tokens
+ISTA, avec le budget d’origine puis avec un budget de test de 8. Les positions
+retenues correspondent exactement et l’écart de la projection finale reste
+inférieur à `5 × 10⁻⁷`. Le bloc complet avec hyper-connexions et MoE reste à
+enchaîner au chemin texte.
 
 ## Sources
 
