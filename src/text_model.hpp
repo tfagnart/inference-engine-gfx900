@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "gguf.hpp"
+#include "logit_head.hpp"
+#include "text_layers.hpp"
+
+namespace gfx900 {
+
+// Full token-ID model: the 40-block trunk plus the output head over one contiguous
+// sequence. Both GGUFs must outlive it. No tokenizer, sampling or MTP.
+class TextModel {
+public:
+    TextModel(const GgufFile& weights, const GgufFile& ngram_shard);
+
+    // Advances one token. An empty logits span skips the projection; a nonempty
+    // span must hold vocab_size values and receives the logits for that token.
+    void step(std::uint32_t token, std::span<float> logits = {});
+
+    std::size_t vocab_size() const noexcept {
+        return vocab;
+    }
+
+private:
+    TextLayers layers_;
+    LogitHead head_;
+};
+
+} // namespace gfx900

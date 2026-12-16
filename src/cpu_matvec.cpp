@@ -11,6 +11,8 @@
 
 // The pinned ggml CPU build exports the vector SiLU used before quantized projections.
 extern "C" void ggml_vec_silu_f32(int n, float* output, const float* input);
+// The pinned ggml CPU build exports the softmax used for attention probabilities and MoE routing.
+extern "C" double ggml_vec_soft_max_f32(int n, float* output, const float* input, float max);
 
 namespace gfx900 {
 
@@ -24,6 +26,16 @@ float cpu_dot(std::span<const float> a, std::span<const float> b) {
 
 void cpu_silu(std::span<float> input) {
     ggml_vec_silu_f32(static_cast<int>(input.size()), input.data(), input.data());
+}
+
+void cpu_softmax(std::span<float> values) {
+    assert(!values.empty());
+    const float max = *std::ranges::max_element(values);
+    const double total = ggml_vec_soft_max_f32(static_cast<int>(values.size()), values.data(), values.data(), max);
+    const float inverse_total = static_cast<float>(1.0 / total);
+    for (float& value : values) {
+        value *= inverse_total;
+    }
 }
 
 void cpu_matvec(const GgufTensor& weights, std::span<const float> input, std::span<float> output,
@@ -49,7 +61,7 @@ void cpu_matvec(const GgufTensor& weights, std::span<const float> input, std::sp
     const std::byte* row = weights.bytes.data() + matrix * output.size() * row_bytes;
 
     const void* activation = input.data();
-    alignas(32) std::array<std::byte, 8704> scratch; // 8192 Q8_0 activations
+    alignas(32) std::array<std::byte, 16384> scratch; // 8192 BF16 activations
     if (traits.vec_dot_type != GGML_TYPE_F32) {
         const auto quantize = ggml_get_type_traits_cpu(traits.vec_dot_type)->from_float;
         if (!quantize || ggml_row_size(traits.vec_dot_type, width) > scratch.size()) {

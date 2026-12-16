@@ -28,9 +28,15 @@ ResidualStreams initial_residual(std::span<const float, model_width> embedding) 
 }
 
 HyperConnection::HyperConnection(const GgufFile& weights, std::string_view prefix)
-    : down_inject_(require_tensor(weights, std::string(prefix) + "_down_inject.weight", q8_0::type,
-                                  {total_width, low_rank + residual_count})),
-      up_(require_tensor(weights, std::string(prefix) + "_up.weight", q8_0::type, {low_rank, total_width})) {
+    : HyperConnection(weights, prefix, q8_0::type, true) {}
+
+HyperConnection::HyperConnection(const GgufFile& weights)
+    : HyperConnection(weights, "output_hc", 30, false) {}
+
+HyperConnection::HyperConnection(const GgufFile& weights, std::string_view prefix, std::uint32_t type, bool inject)
+    : down_(require_tensor(weights, std::string(prefix) + (inject ? "_down_inject.weight" : "_down.weight"),
+                           type, {total_width, low_rank + (inject ? residual_count : 0)})),
+      up_(require_tensor(weights, std::string(prefix) + "_up.weight", type, {low_rank, total_width})) {
     read_float_tensor(weights, std::string(prefix) + "_norm.weight", {total_width}, norm_);
     epsilon_ = weights.metadata_float32("qwen4exp.attention.layer_norm_rms_epsilon").value_or(0.0f);
     if (!std::isfinite(epsilon_) || epsilon_ <= 0.0f) {
@@ -47,8 +53,8 @@ HyperConnectionMix HyperConnection::mix(const ResidualStreams& residual) const {
         }
     }
 
-    std::array<float, low_rank + residual_count> projected;
-    cpu_matvec(down_inject_, normalized, projected);
+    std::array<float, low_rank + residual_count> projected{};
+    cpu_matvec(down_, normalized, std::span(projected).first(down_.shape[1]));
     std::array<float, low_rank> low;
     for (std::size_t i = 0; i < low.size(); ++i) {
         low[i] = projected[i] * stream_mean;

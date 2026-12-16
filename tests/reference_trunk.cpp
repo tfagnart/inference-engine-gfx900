@@ -223,8 +223,8 @@ int main(int argc, char** argv) {
         const gfx900::GgufFile weights(argv[1]), ngram(argv[2]);
         const auto tokens = ref.tokens.size();
         // Fixture bounds for propagated rounding; isolated components keep the strict limits.
-        const bool prefix = check_chain(weights, ngram, ref.tokens, ref.delta.incoming, 8, 0.04, 0.0025);
-        const bool trunk = check_chain(weights, ngram, ref.tokens, ref.sparse.residual, 40, 2.5, 0.24);
+        const bool prefix = check_chain(weights, ngram, ref.tokens, ref.delta.incoming, 8, 0.0025, 0.0003);
+        const bool trunk = check_chain(weights, ngram, ref.tokens, ref.sparse.residual, 40, 2.9, 0.23);
 
         gfx900::LinearLayer linear(weights, 8);
         gfx900::DeltaNet delta(weights, 8);

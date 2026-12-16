@@ -241,7 +241,15 @@ static const float * decode(llama_context * ctx, llama_batch_ext * batch,
 }
 
 static void run(const char * model_path, int steps, std::string_view mode) {
-    const bool unpacked = mode == "--trunk-unpacked-serial" || mode == "--head-unpacked-serial";
+    constexpr std::string_view unpacked_marker = "-unpacked";
+    const auto marker = mode.find(unpacked_marker);
+    const bool unpacked = marker != std::string_view::npos;
+    std::string unpacked_mode;
+    if (unpacked) {
+        unpacked_mode = mode;
+        unpacked_mode.erase(marker, unpacked_marker.size());
+        mode = unpacked_mode;
+    }
     ggml_backend_dev_t offload_devices[] = {nullptr};
     auto mp = llama_model_default_params();
     mp.devices = offload_devices;
@@ -269,8 +277,8 @@ static void run(const char * model_path, int steps, std::string_view mode) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model.get());
     const int n_vocab = llama_vocab_n_tokens(vocab);
-    const bool trace_head = mode == "--head-serial" || mode == "--head-unpacked-serial";
-    const bool trace_trunk = mode == "--trunk-serial" || mode == "--trunk-unpacked-serial";
+    const bool trace_head = mode == "--head-serial";
+    const bool trace_trunk = mode == "--trunk-serial";
     const bool serial = trace_head || trace_trunk || mode == "--layer1-serial" || mode == "--layer2-serial"
                      || mode == "--layer3-serial" || mode == "--layer3-short-serial";
     const bool trace_layer1 = mode == "--layer1" || mode == "--layer1-serial";
@@ -391,7 +399,7 @@ static void run(const char * model_path, int steps, std::string_view mode) {
               << "prompt\t" << active_prompt << '\n'
               << "vocab_size\t" << n_vocab << '\n'
               << "steps_requested\t" << steps << '\n';
-    if (trace_head || trace_trunk) {
+    if (unpacked || trace_head || trace_trunk) {
         std::cout << "cpu_repack\t" << (unpacked ? "disabled" : "enabled") << '\n';
     }
     if (trace_layer3) {
@@ -502,7 +510,9 @@ int main(int argc, char ** argv) {
                               || mode == "--layer2" || mode == "--layer2-serial"
                               || mode == "--layer3-serial" || mode == "--layer3-short-serial"
                               || mode == "--trunk-serial" || mode == "--head-serial"
-                              || mode == "--trunk-unpacked-serial" || mode == "--head-unpacked-serial");
+                              || mode == "--trunk-unpacked-serial" || mode == "--head-unpacked-serial"
+                              || mode == "--layer2-unpacked-serial" || mode == "--layer3-unpacked-serial"
+                              || mode == "--layer3-short-unpacked-serial");
     if (argc >= 3) {
         const std::string_view arg(argv[2]);
         const auto end = arg.data() + arg.size();
@@ -514,6 +524,7 @@ int main(int argc, char ** argv) {
                   << " FIRST_SHARD.gguf [STEPS [--all-logits | --embeddings | --layer0 | --layer1 | "
                       "--layer1-serial | --layer2 | --layer2-serial | --layer3-serial | "
                       "--layer3-short-serial | --trunk-serial | --head-serial | "
+                      "--layer2-unpacked-serial | --layer3-unpacked-serial | --layer3-short-unpacked-serial | "
                       "--trunk-unpacked-serial | --head-unpacked-serial]]\n";
         return 2;
     }

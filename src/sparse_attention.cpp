@@ -7,9 +7,6 @@
 
 #include <limits>
 
-// The pinned ggml CPU build exports the softmax used for attention probabilities.
-extern "C" double ggml_vec_soft_max_f32(int n, float* output, const float* input, float max);
-
 namespace gfx900 {
 namespace {
 
@@ -95,13 +92,7 @@ void SparseAttention::step(std::span<const float, model_width> input, std::span<
             half_dot(head_width, &logit, 0, kv.key.data() + kv_offset, 0, query.data() + offset, 0, 1);
             logit *= scale;
         }
-        const float max_logit = *std::ranges::max_element(packed_probs_);
-        const double total = ggml_vec_soft_max_f32(packed_width, packed_probs_.data(), packed_probs_.data(),
-                                                  max_logit);
-        const float inverse_total = static_cast<float>(1.0 / total);
-        for (float& probability : packed_probs_) {
-            probability *= inverse_total;
-        }
+        cpu_softmax(packed_probs_);
         std::fill(packed_v_.begin(), packed_v_.end(), std::uint16_t{0});
         for (std::size_t channel = 0; channel < head_width; ++channel) {
             for (std::size_t i = 0; i < selected.size(); ++i) {

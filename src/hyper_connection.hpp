@@ -20,19 +20,22 @@ struct HyperConnectionMix {
     std::array<float, residual_count> inject_logits;
 };
 
-// Merged Q8_0 down/inject projection as stored in the ISTA model.
+// Layer mixers have a merged Q8_0 down/inject projection. The output mixer uses BF16 with no injection.
 // The GgufFile must outlive the mixer.
 class HyperConnection {
 public:
     HyperConnection(const GgufFile& weights, std::string_view prefix);
+    explicit HyperConnection(const GgufFile& weights);
 
     HyperConnectionMix mix(const ResidualStreams& residual) const;
     static void combine(ResidualStreams& residual, std::span<const float, model_width> output,
                         std::span<const float, residual_count> inject_logits);
 
 private:
+    HyperConnection(const GgufFile& weights, std::string_view prefix, std::uint32_t type, bool inject);
+
     ResidualStreams norm_;
-    const GgufTensor& down_inject_;
+    const GgufTensor& down_;
     const GgufTensor& up_;
     float epsilon_;
 };

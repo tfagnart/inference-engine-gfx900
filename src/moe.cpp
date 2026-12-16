@@ -4,6 +4,7 @@
 #include "model_math.hpp"
 #include "model_tensor.hpp"
 
+#include <algorithm>
 #include <numeric>
 
 namespace gfx900 {
@@ -52,32 +53,34 @@ Moe::Moe(const GgufFile& weights, std::size_t layer)
 }
 
 ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, model_width> output) const {
-    std::array<float, expert_count> logits;
-    cpu_matvec(router_, input, logits);
-    if (!std::ranges::all_of(logits, [](float logit) { return std::isfinite(logit); })) {
+    std::array<float, expert_count> probabilities;
+    cpu_matvec(router_, input, probabilities);
+    if (!std::ranges::all_of(probabilities, [](float logit) { return std::isfinite(logit); })) {
         throw std::runtime_error("non-finite expert routing logit");
     }
+    // Round all router probabilities before selecting and renormalizing the top eight.
+    cpu_softmax(probabilities);
     std::array<std::size_t, expert_count> order;
     std::iota(order.begin(), order.end(), 0);
     ExpertIds chosen;
     std::partial_sort_copy(order.begin(), order.end(), chosen.begin(), chosen.end(),
-                           [&logits](std::size_t a, std::size_t b) {
-                               return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+                           [&probabilities](std::size_t a, std::size_t b) {
+                               return probabilities[a] == probabilities[b]
+                                   ? a < b : probabilities[a] > probabilities[b];
                            });
 
-    // Softmax across the selected subset equals full softmax followed by top-k renormalization.
-    std::array<float, std::tuple_size_v<ExpertIds>> probabilities;
-    float total = 0;
-    for (std::size_t i = 0; i < chosen.size(); ++i) {
-        probabilities[i] = std::exp(logits[chosen[i]] - logits[chosen[0]]);
-        total += probabilities[i];
+    // Match ggml_sum_rows and the graph's clamp before F32 division.
+    double sum = 0;
+    for (const auto id : chosen) {
+        sum += probabilities[id];
     }
+    const float denominator = std::max(static_cast<float>(sum), 0x1p-14f);
 
     // input may alias output, so accumulate locally and copy once at the end.
     std::array<float, model_width> result, mixed{};
-    for (std::size_t i = 0; i < chosen.size(); ++i) {
-        expert(expert_gate_, expert_up_, expert_down_, chosen[i], input, result);
-        const float weight = probabilities[i] / total;
+    for (const auto id : chosen) {
+        expert(expert_gate_, expert_up_, expert_down_, id, input, result);
+        const float weight = probabilities[id] / denominator;
         for (std::size_t j = 0; j < model_width; ++j) {
             mixed[j] += weight * result[j];
         }

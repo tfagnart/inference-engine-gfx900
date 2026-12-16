@@ -41,13 +41,14 @@ void DeltaNet::step(std::span<const float, model_width> input, std::span<float, 
     cpu_matvec(beta_alpha_, input, beta_alpha);
 
     std::array<float, channels> qkv;
+    // The pinned Zen 3 four-tap kernel rounds each product before summing.
     for (std::size_t i = 0; i < channels; ++i) {
         const float* kernel = conv_.data() + i * taps;
         float value = 0;
         for (std::size_t tap = 0; tap < history_.size(); ++tap) {
-            value = std::fma(history_[(oldest_ + tap) % history_.size()][i], kernel[tap], value);
+            value += history_[(oldest_ + tap) % history_.size()][i] * kernel[tap];
         }
-        qkv[i] = std::fma(qkv_gate[i], kernel[taps - 1], value);
+        qkv[i] = qkv_gate[i] * kernel[taps - 1] + value;
     }
     cpu_silu(qkv);
     std::copy_n(qkv_gate.begin(), channels, history_[oldest_].begin());

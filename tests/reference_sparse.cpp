@@ -25,11 +25,11 @@ using reference_tsv::number;
 
 constexpr std::size_t residual_width = model_width * gfx900::residual_count;
 constexpr reference_tsv::Tolerance tolerance{5e-6, 2e-6};
-// The serial four-block fixture includes rounding at the earlier quantized projections.
-constexpr reference_tsv::Tolerance chained_tolerance{4.1e-3, 0.0};
-constexpr double chained_rms_limit = 2.5e-4;
+// The repacked projections can move later quantized activations across code boundaries.
+constexpr reference_tsv::Tolerance repacked_chained_tolerance{3.3e-2, 0.0};
 
 struct Reference {
+    bool unpacked = false;
     std::size_t budget = 0;
     std::vector<std::uint32_t> tokens;
     std::vector<std::vector<std::size_t>> selected;
@@ -54,7 +54,9 @@ Reference load_reference(const char* path) {
     for (std::string storage; std::getline(input, storage);) {
         std::string_view row(storage);
         const auto key = field(row);
-        if (key == "prompt_ids") {
+        if (key == "cpu_repack") {
+            reference.unpacked = row == "disabled";
+        } else if (key == "prompt_ids") {
             if (!reference.tokens.empty() || row.empty() || row.back() == '\t') {
                 throw std::runtime_error("invalid prompt_ids row");
             }
@@ -168,6 +170,8 @@ bool check_block(const gfx900::GgufFile& weights, const char* ngram_path,
 
     const gfx900::GgufFile ngram(ngram_path);
     gfx900::TextLayers layers(weights, ngram, budget_override);
+    const auto chained_tolerance = reference.unpacked ? tolerance : repacked_chained_tolerance;
+    const double chained_rms_limit = reference.unpacked ? 1e-6 : 1.1e-3;
     for (std::size_t i = 0; i < reference.tokens.size(); ++i) {
         compare(layers.step(reference.tokens[i]), reference.residual, i, chained_tolerance);
     }

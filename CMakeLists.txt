@@ -19,7 +19,7 @@ set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml bu
 if(GFX900_LLAMA_CPP)
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
         src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp
-        src/sparse_layer.cpp)
+        src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp)
     target_include_directories(gfx900-text PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
@@ -53,5 +53,8 @@ if(BUILD_TESTING)
 
         add_executable(gfx900-check-trunk tests/reference_trunk.cpp)
         target_link_libraries(gfx900-check-trunk PRIVATE gfx900-text)
+
+        add_executable(gfx900-check-head tests/reference_head.cpp)
+        target_link_libraries(gfx900-check-head PRIVATE gfx900-text)
     endif()
 endif()

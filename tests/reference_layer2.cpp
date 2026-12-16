@@ -29,13 +29,13 @@ constexpr std::size_t residual_width = model_width * residual_count;
 constexpr std::size_t projection_width = 4096;
 constexpr std::size_t expert_count = 256;
 constexpr reference_tsv::Tolerance tolerance{5e-6, 2e-6};
-// Quantization boundaries amplify small differences once stages are chained.
+// The repacked projections can move later quantized activations across code boundaries.
 constexpr reference_tsv::Tolerance isolated_block_tolerance{5e-4, 0.0};
 constexpr reference_tsv::Tolerance batch_delta_tolerance{1.6e-3, 0.0};
-constexpr reference_tsv::Tolerance serial_integrated_tolerance{2e-3, 0.0};
-constexpr reference_tsv::Tolerance batch_integrated_tolerance{4.1e-3, 0.0};
+constexpr reference_tsv::Tolerance repacked_integrated_tolerance{1.8e-2, 0.0};
 
 struct Reference {
+    bool unpacked = false;
     std::vector<std::uint32_t> tokens;
     Trace<float> layer1_out{"layer1_out", residual_width, {}};
     Trace<float> attn_input{"layer2_attn_input", model_width, {}};
@@ -59,7 +59,9 @@ Reference load_reference(const char* path) {
     for (std::string storage; std::getline(input, storage);) {
         std::string_view line(storage);
         const auto key = field(line);
-        if (key == "prompt_ids") {
+        if (key == "cpu_repack") {
+            reference.unpacked = line == "disabled";
+        } else if (key == "prompt_ids") {
             if (!reference.tokens.empty() || line.empty() || line.back() == '\t') {
                 throw std::runtime_error("invalid prompt_ids row");
             }
@@ -106,11 +108,14 @@ int main(int argc, char** argv) {
     }
     try {
         auto reference = load_reference(argv[3]);
+        if (batch && reference.unpacked) {
+            throw std::runtime_error("the unpacked fixture is serial");
+        }
         const gfx900::GgufFile weights(argv[1]);
         const gfx900::GgufFile ngram_shard(argv[2]);
         const std::size_t prompt_size = reference.tokens.size();
-        const auto integrated_tolerance = batch ? batch_integrated_tolerance : serial_integrated_tolerance;
-        const double integrated_rms_limit = batch ? 2.5e-4 : 1e-4;
+        const auto integrated_tolerance = reference.unpacked ? tolerance : repacked_integrated_tolerance;
+        const double integrated_rms_limit = reference.unpacked ? 1e-6 : 6.5e-4;
         auto projection_out = reference.attn_output;
         projection_out.name = "layer2_attn_out (Q4_K projection replay)";
         auto post_out = reference.layer2_out;
@@ -157,7 +162,7 @@ int main(int argc, char** argv) {
                 std::ranges::copy(token_input<residual_width>(reference.layer1_out, i),
                                   residual.begin());
                 layer.step(residual);
-                compare(residual, isolated_out, i, isolated_block_tolerance);
+                compare(residual, isolated_out, i, reference.unpacked ? tolerance : isolated_block_tolerance);
             }
         }
 
