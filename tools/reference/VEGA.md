@@ -581,6 +581,52 @@ Debian `build/q6-head.rHZ34HlB/results.log` records the isolated probe.
 `q6-head.log`, `pair-cost.log`, `profile-delta.log` and SDK logs. The
 original Strata preset was verified after all three windows.
 
+### Parallel DeltaNet heads
+
+The recurrent loop runs DeltaNet's 32 independent heads with up to six
+OpenMP threads. A head retains the same state layout and dot/FMA order.
+The convolution ring, cell order and dense projections are unchanged.
+
+Debian Release CPU and HIP builds passed `-Werror` and CTest. At
+`OMP_NUM_THREADS=1` and `6`, all 983,040 outputs from 16 consecutive
+cells in each of the 30 recurrent blocks matched `4d901d1` bit for bit
+in both builds. The text and mixed 185/32 replays matched the archived
+builds: 80,351,232 bytes per build across both fixtures, including
+residuals and every logit checked. CLI text, head/projector fixtures and
+OpenAI SDK regressions also matched.
+
+Three alternating warm fresh-process pairs used the same HIP CLI
+185/32-token workload against `4d901d1` with `OMP_NUM_THREADS=6`.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Before | 16.269 / 16.229 / 16.300 | 10.997 / 10.917 / 10.866 |
+| Parallel heads | 17.441 / 17.582 / 17.326 | 11.383 / 11.357 / 11.331 |
+| Median throughput change | **+7.2%** | **+4.0%** |
+
+Q8_0 OCR matched the BF16 CPU reference text: 1.688 s for image
+encoding, 9.398 s for text prefill and 1.440 s for text decode.
+HIP SSE reached first text at 10.582 and 10.622 s on the 185/32 workload.
+In the diagnostic profile, DeltaNet core time (excluding projections)
+went from 1,030 to 278 ms in prefill and from 182 to 67 ms in decode.
+
+Timed HIP replays measured 87.676–88.639 ms for one cell and
+154.098–156.131 ms for two cells (medians 88.185 and 155.643 ms over
+five runs), with the archived target IDs on every run. Three fresh
+processes and the archived CPU build produced identical 78,315,520-byte
+F32 dumps at both widths (SHA-256 `684abecf…8b2ca0`). At 21/32
+agreement with the pinned CPU draft, whose measured 23.011 ms already
+includes the CPU head, the median pair budget is 146.056 ms including
+draft and rollback; the measured pair already exceeds it by 9.6 ms, so
+speculative decoding remains outside the budget even with free rollback.
+
+Debian `build/openai.dSnCkWHT/` holds the isolated checker, F32 dumps,
+replay, CLI and SDK logs, pair runs and `profile-delta.log`. One first
+`--pairs` invocation in this window reported a differing greedy ID at
+width 2; it was not reproduced in the five runs above (all exact) or in
+`run-delta-replay.sh`. The original Strata preset was verified after
+each window.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against

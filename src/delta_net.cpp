@@ -6,6 +6,10 @@
 
 #include <algorithm>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace gfx900 {
 namespace {
 
@@ -64,6 +68,11 @@ void DeltaNet::step(std::span<const float, model_width> input, std::span<float, 
     }
 
     std::array<float, value_width> hidden;
+#ifdef _OPENMP
+    // Each head owns its state rows and hidden slice.
+    const int threads = omp_in_parallel() ? 1 : std::min(omp_get_max_threads(), 6);
+    #pragma omp parallel for num_threads(threads) schedule(static) if(threads > 1)
+#endif
     for (std::size_t head = 0; head < value_heads; ++head) {
         const std::size_t qk_offset = (head % qk_heads) * head_width;
         const auto query = std::span(qkv).subspan(qk_offset, head_width);
