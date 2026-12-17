@@ -1,6 +1,8 @@
 #include "text_model.hpp"
 
+#include <algorithm>
 #include <stdexcept>
+#include <vector>
 
 namespace gfx900 {
 
@@ -18,6 +20,29 @@ void TextModel::step(std::uint32_t token, std::span<float> logits) {
     const auto residual = layers_.step(token);
     if (!logits.empty()) {
         head_.project(head_.mix(residual), logits);
+    }
+}
+
+void TextModel::prefill(std::span<const std::uint32_t> tokens, std::span<float> logits,
+                        const std::function<bool()>& alive) {
+    if (!logits.empty() && logits.size() != vocab) {
+        throw std::invalid_argument("logit span must hold the full vocabulary");
+    }
+    if (tokens.empty()) {
+        return;
+    }
+    constexpr std::size_t chunk_size = 32;
+    std::vector<ResidualStreams> scratch(std::min(tokens.size(), chunk_size));
+    std::span<ResidualStreams> rows;
+    do {
+        const auto count = std::min(tokens.size(), scratch.size());
+        rows = std::span(scratch).first(count);
+        layers_.prefill(tokens.first(count), rows, alive);
+        tokens = tokens.subspan(count);
+    } while (!tokens.empty());
+    if (!logits.empty()) {
+        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
+        head_.project(head_.mix(rows.back()), logits);
     }
 }
 

@@ -118,13 +118,17 @@ bool check_trunk(const gfx900::GgufFile& weights, const gfx900::GgufFile& shard,
     gfx900::TextLayers layers(weights, shard, 0, 4);
     constexpr reference_tsv::Tolerance strict{5e-6, 2e-6};
     constexpr reference_tsv::Tolerance chained{6e-3, 0.0};
-    for (std::size_t i = 0; i < prefix; ++i) {
-        reference_tsv::compare(layers.step(*ref.tokens[i]), ref.early, i, strict);
-    }
+    const auto check_prefill = [&](std::size_t first, std::size_t last, reference_tsv::Tolerance tolerance) {
+        std::vector<std::uint32_t> tokens;
+        for (auto i = first; i < last; ++i) tokens.push_back(*ref.tokens[i]);
+        std::vector<ResidualStreams> rows(tokens.size());
+        layers.prefill(tokens, rows);
+        for (std::size_t i = 0; i < rows.size(); ++i) reference_tsv::compare(rows[i], ref.early, first + i, tolerance);
+    };
+    check_prefill(0, prefix, strict);
     reference_tsv::compare(layers.step_image(projected, nx, ny), ref.early, resume - 1, chained);
-    for (std::size_t i = resume; i < cells; ++i) {
-        reference_tsv::compare(layers.step(*ref.tokens[i]), ref.early, i, chained);
-    }
+    check_prefill(resume, cells - 1, chained);
+    reference_tsv::compare(layers.step(*ref.tokens.back()), ref.early, cells - 1, chained);
     ref.early.report();
     const auto checked_values = (prefix + 1 + cells - resume) * ref.early.width;
     const auto rms = std::sqrt(ref.early.squared_error / checked_values);

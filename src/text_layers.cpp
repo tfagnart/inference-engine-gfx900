@@ -82,6 +82,33 @@ TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std
       layers_(build_layers(weights, top_k_override, layer_count, experts)), ple_(weights),
       image_token_id_(weights.metadata_unsigned("qwen4exp.ple.image_token_id").value_or(0)) {}
 
+void TextLayers::run_layer(std::size_t index, ResidualStreams& residual, const RopePosition* rope_position) {
+    std::visit([&residual, rope_position](auto& layer) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(layer)>, SparseLayer>) {
+            layer.step(residual, rope_position);
+        } else {
+            layer.step(residual);
+        }
+    }, layers_[index]);
+}
+
+std::optional<RopePosition> TextLayers::compact_rope(std::size_t position) const {
+    if (!multimodal_) {
+        return std::nullopt;
+    }
+    if (!std::in_range<std::int32_t>(position)) {
+        throw std::out_of_range("compact text position exceeds int32");
+    }
+    const auto p = static_cast<std::int32_t>(position);
+    return RopePosition{p, p, p, 0};
+}
+
+void TextLayers::remember(std::uint32_t token) {
+    previous_[0] = previous_[1];
+    previous_[1] = token;
+    previous_count_ = std::min(previous_count_ + 1, previous_.size());
+}
+
 ResidualStreams TextLayers::advance(std::span<const float, model_width> input, std::uint32_t token,
                                    const RopePosition* rope_position, ResidualStreams* layer1_out) {
     std::array<float, model_width> values;
@@ -92,38 +119,64 @@ ResidualStreams TextLayers::advance(std::span<const float, model_width> input, s
         if (i == 1) {
             ple_.step(values, residual);
         }
-        std::visit([&residual, rope_position](auto& layer) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(layer)>, SparseLayer>) {
-                layer.step(residual, rope_position);
-            } else {
-                layer.step(residual);
-            }
-        }, layers_[i]);
+        run_layer(i, residual, rope_position);
         if (i == 1 && layer1_out) {
             *layer1_out = residual;
         }
     }
 
-    previous_[0] = previous_[1];
-    previous_[1] = token;
-    previous_count_ = std::min(previous_count_ + 1, previous_.size());
+    remember(token);
     return residual;
 }
 
 ResidualStreams TextLayers::step(std::uint32_t token, ResidualStreams* layer1_out) {
-    RopePosition rope{};
-    if (multimodal_) {
-        if (!std::in_range<std::int32_t>(position_)) {
-            throw std::out_of_range("compact text position exceeds int32");
-        }
-        const auto p = static_cast<std::int32_t>(position_);
-        rope = {p, p, p, 0};
-    }
+    const auto rope = compact_rope(position_);
     std::array<float, model_width> values;
     embedding_.read(token, values);
-    const auto residual = advance(values, token, multimodal_ ? &rope : nullptr, layer1_out);
+    const auto residual = advance(values, token, rope ? &*rope : nullptr, layer1_out);
     ++position_;
     return residual;
+}
+
+void TextLayers::prefill(std::span<const std::uint32_t> tokens, std::span<ResidualStreams> rows,
+                         const std::function<bool()>& alive) {
+    if (tokens.size() != rows.size()) {
+        throw std::invalid_argument("prefill token and row counts must match");
+    }
+    if (tokens.empty()) {
+        return;
+    }
+    const std::size_t count = tokens.size();
+    constexpr std::size_t int32_max = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (multimodal_ && (position_ > int32_max || count - 1 > int32_max - position_)) {
+        throw std::out_of_range("compact text position exceeds int32");
+    }
+
+    const auto cancelled = [&]() {
+        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
+    };
+
+    // Validate text IDs before advancing the sequence; the output rows double as embedding scratch.
+    for (std::size_t i = 0; i < count; ++i) {
+        cancelled();
+        embedding_.read(tokens[i], std::span<float, model_width>(rows[i].data(), model_width));
+        rows[i] = initial_residual(std::span<const float, model_width>(rows[i].data(), model_width));
+    }
+
+    std::array<float, model_width> ngram_values;
+    for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
+        for (std::size_t i = 0; i < count; ++i) {
+            cancelled();
+            if (layer == 1) {
+                ngram_.gather(ngram_.rows(tokens[i], std::span(previous_).last(previous_count_)), ngram_values);
+                ple_.step(ngram_values, rows[i]);
+                remember(tokens[i]);
+            }
+            const auto rope = compact_rope(position_ + i);
+            run_layer(layer, rows[i], rope ? &*rope : nullptr);
+        }
+    }
+    position_ += count;
 }
 
 ResidualStreams TextLayers::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny) {

@@ -73,26 +73,13 @@ std::uint32_t GreedyGenerator::prefill(const ChatPrompt& prompt, std::span<const
                                        std::size_t image_nx, std::size_t image_ny,
                                        std::function<bool()> alive) {
     logits_.resize(model_.vocab_size());
-    const auto cancelled = [&]() {
-        if (alive && !alive()) throw std::runtime_error("generation cancelled");
-    };
-    // Prefill: every cell but the last skips the head projection; the last cell logs
-    // the full vocabulary and its greedy pick is the first emitted token.
     const auto started = std::chrono::steady_clock::now();
-    for (const auto token : prompt.before) {
-        cancelled();
-        model_.step(token);
-    }
+    model_.prefill(prompt.before, {}, alive);
     if (!image.empty()) {
-        cancelled();
+        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
         model_.step_image(image, image_nx, image_ny);
     }
-    for (std::size_t i = 0; i + 1 < prompt.after.size(); ++i) {
-        cancelled();
-        model_.step(prompt.after[i]);
-    }
-    cancelled();
-    model_.step(prompt.after.back(), logits_);
+    model_.prefill(prompt.after, logits_, alive);
     prefill_ms_ = milliseconds(started, std::chrono::steady_clock::now());
     previous_ = greedy(logits_);
     return previous_;

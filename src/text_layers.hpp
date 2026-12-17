@@ -3,6 +3,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <span>
 #include <variant>
 #include <vector>
@@ -32,6 +34,12 @@ public:
 
     ResidualStreams step(std::uint32_t token, ResidualStreams* layer1_out = nullptr);
 
+    // Process cells in sequence order within each layer. rows holds one residual per token.
+    // Two empty spans are a no-op; differing sizes are rejected before mutation.
+    // If alive is supplied and returns false between cells, throws; discard the sequence.
+    void prefill(std::span<const std::uint32_t> tokens, std::span<ResidualStreams> rows,
+                 const std::function<bool()>& alive = {});
+
     // Feeds one row-major merged image (nx * ny rows of model_width floats) as image-token cells
     // at compact positions [base, base + i/nx, base + i%nx, 0]; returns the last row's residual.
     // Text steps after it resume at base + max(nx, ny) with explicit IM-RoPE positions.
@@ -41,6 +49,10 @@ private:
     // One cell through every layer; rope_position only reaches sparse layers.
     ResidualStreams advance(std::span<const float, model_width> input, std::uint32_t token,
                             const RopePosition* rope_position, ResidualStreams* layer1_out);
+
+    void run_layer(std::size_t index, ResidualStreams& residual, const RopePosition* rope_position);
+    std::optional<RopePosition> compact_rope(std::size_t position) const;
+    void remember(std::uint32_t token);
 
     TokenEmbedding embedding_;
     Ngram ngram_;

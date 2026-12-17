@@ -472,6 +472,40 @@ Logs and commands are in Debian `build/openai.H51RiRTw/`
 (`gfx900-run-dense-sweep.sh`). The original Strata preset was verified
 after each window.
 
+### Layer-major text prefill
+
+The CLI and server prefill up to 32 text cells at a time, keeping cell
+order within each layer. PLE runs between blocks 0 and 1 and retains its
+history across chunks and the CLI's image prefix. The head runs on the
+last text cell; the decode loop still advances one token at a time.
+
+Debian Release builds ran three alternating fresh-process pairs against
+`448ba68`, with the 185-token prompt, `OMP_NUM_THREADS=6`,
+`GGML_DISABLE_VULKAN=1` and `--hip --tokens 33`. Both binaries were
+warmed before timing. All generated text matched.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Before | 11.994 / 12.059 / 12.077 | 10.127 / 10.111 / 10.129 |
+| Layer-major | 15.385 / 15.220 / 15.287 | 10.147 / 10.104 / 10.079 |
+| Median throughput change | **+26.8%** | **−0.2%** |
+
+Variable-width replay matched all 185 prompt residuals, the final
+logits and 32 more residuals and logits bit for bit. Both CPU and HIP
+passed in plain text and with a Q8_0 image prefix and a reduced QSA
+budget of eight, which exercises sparse selection. The mixed Q8_0
+and BF16 regressions and the 32-ID head checks matched prior logs.
+Q8_0 OCR text matched, taking 1.697 s for the image, 10.064 s for
+text prefill and 1.623 s for text decode.
+
+OpenAI SDK tests passed in both builds, including SSE `[DONE]`,
+request isolation and cancellation during prefill. The two 185/32
+HIP streaming requests delivered first text at 12.076 and 12.024 s.
+Logs and commands are in Debian `build/openai.8FnWGU1M/`
+(`run-prefill-integration.sh`, `openai-{cpu,hip}/`) and
+`build/openai.8FnWGU1M/` (`check-prefill.cpp`, `prefill-{cpu,hip}.log`).
+The original Strata preset was verified after both windows.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against

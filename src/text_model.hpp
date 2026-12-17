@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 
 #include "gguf.hpp"
@@ -23,6 +24,11 @@ public:
     // Advances one token. An empty logits span skips the projection; a nonempty
     // span must hold vocab_size values and receives the logits for that token.
     void step(std::uint32_t token, std::span<float> logits = {});
+
+    // Prefill a text span in bounded chunks; project only the final row when requested.
+    // An empty span does no work. Discard the model if cancelled.
+    void prefill(std::span<const std::uint32_t> tokens, std::span<float> logits = {},
+                 const std::function<bool()>& alive = {});
 
     // Feeds one row-major merged image (nx * ny rows of 2048 floats). A nonempty logits
     // span must hold vocab_size values and receives the logits for the last image row.
