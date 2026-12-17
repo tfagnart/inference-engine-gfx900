@@ -45,7 +45,7 @@ if(GFX900_LLAMA_CPP)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
 
-    # OpenMP parallelizes the CPU-routed MoE experts; without it moe.cpp stays serial.
+    # OpenMP parallelizes dense CPU rows and routed MoE experts.
     find_package(OpenMP)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(gfx900-text PRIVATE OpenMP::OpenMP_CXX)

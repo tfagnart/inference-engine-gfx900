@@ -9,6 +9,10 @@
 #include <limits>
 #include <stdexcept>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 // The pinned ggml CPU build exports the vector SiLU used before quantized projections.
 extern "C" void ggml_vec_silu_f32(int n, float* output, const float* input);
 // The pinned ggml CPU build exports the softmax used for attention probabilities and MoE routing.
@@ -71,7 +75,20 @@ void cpu_matvec(const GgufTensor& weights, std::span<const float> input, std::sp
         activation = scratch.data();
     }
 
-    // shortcut: serial CPU rows for layer validation, parallelize when measuring engine throughput.
+#ifdef _OPENMP
+    // Keep routed experts on the outer MoE team; small matrices don't amortize a row team.
+    constexpr std::size_t parallel_bytes = 512 * 1024;
+    if (shape.size() == 2 && weights.bytes.size() >= parallel_bytes && !omp_in_parallel()) {
+        const int threads = std::min(omp_get_max_threads(), 6);
+        if (threads > 1) {
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (std::size_t i = 0; i < output.size(); ++i) {
+                traits.vec_dot(width, &output[i], 0, row + i * row_bytes, 0, activation, 0, 1);
+            }
+            return;
+        }
+    }
+#endif
     for (float& value : output) {
         traits.vec_dot(width, &value, 0, row, 0, activation, 0, 1);
         row += row_bytes;

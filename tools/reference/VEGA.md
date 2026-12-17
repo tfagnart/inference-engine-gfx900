@@ -434,6 +434,44 @@ Logs and SDK test commands: `build/openai.h4kIFOiT/` on Debian
 (`openai-128k-{cpu,hip}/` and `run-openai-{check,regression}.sh`).
 The original Strata service was verified after the window.
 
+### Dense CPU row parallelism
+
+On the HIP path, the rows of two-dimensional CPU matrices of at least
+512 KiB now run on up to six OpenMP threads. Each row still uses the
+same pinned ggml dot product and the activation is quantized once.
+Routed expert matrices keep the existing expert-level parallelism.
+
+Debian Release builds ran three alternating fresh-process pairs against
+`3bff64b`, with the 185-token prompt above, `OMP_NUM_THREADS=6`,
+`GGML_DISABLE_VULKAN=1` and `--hip --tokens 33`. An instrumented replay
+of each binary warmed the files before the timed runs.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Before | 8.236 / 8.182 / 8.164 | 6.808 / 6.795 / 6.749 |
+| Dense rows | 11.932 / 12.036 / 12.012 | 10.050 / 10.120 / 10.079 |
+| Median throughput gain | **46.8%** | **48.3%** |
+
+Both CPU and HIP builds matched all 1,918,543 isolated F32 values
+across 522 matrices, including a 3,079-row tail. The HIP replays matched
+317,787 trace records, including input and output hashes for projections,
+logit hashes and decode IDs. The 32-ID CPU/HIP head and mixed Q8_0/BF16
+logs matched prior runs byte for byte. Q8_0 OCR text matched, with
+1.699 s for image encoding, 11.214 s for text prefill and 1.629 s for
+text decode; these are separate single-run timings.
+
+The original relink produced different text once in an exploratory run.
+The same binary and cutoff reproduced the reference text on two later
+runs. The discrepant run was not reproduced. A single-pass cutoff
+screen favored 512 KiB over 128 KiB and 2 MiB; initializing ggml once
+and using pinned HIP staging both remained near the warm baseline.
+
+Logs and commands are in Debian `build/openai.H51RiRTw/`
+(`run-dense-validation.sh`, `trace-*.tsv`, `base-*.time`,
+`candidate-*.time`) and `build/dense-trace.EMPJRghz/`
+(`gfx900-run-dense-sweep.sh`). The original Strata preset was verified
+after each window.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against
