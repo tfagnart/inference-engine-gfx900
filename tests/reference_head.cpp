@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <memory>
 
@@ -91,7 +92,8 @@ Reference load_reference(const char* path) {
     return ref;
 }
 
-bool check_isolated(const gfx900::GgufFile& weights, Reference& ref, std::array<float, vocab>& scores) {
+bool check_isolated(const gfx900::GgufFile& weights, Reference& ref, std::array<float, vocab>& scores,
+                    gfx900::HipExperts* hip) {
     const gfx900::LogitHead head(weights);
     ResidualStreams residual;
     std::ranges::copy(ref.residual.values, residual.begin());
@@ -102,6 +104,14 @@ bool check_isolated(const gfx900::GgufFile& weights, Reference& ref, std::array<
     projection.name = "logit (Q6_K projection replay)";
     head.project(oracle_mixed, scores);
     compare(scores, projection, 0, strict);
+    if (hip) {
+        const gfx900::LogitHead gpu_head(weights, hip);
+        std::vector<float> gpu_scores(vocab);
+        gpu_head.project(oracle_mixed, gpu_scores);
+        if (std::memcmp(scores.data(), gpu_scores.data(), vocab * sizeof(float)) != 0) {
+            throw std::runtime_error("HIP projection differs from CPU on the pinned head activation");
+        }
+    }
     auto isolated = ref.logits;
     isolated.name = "logit (isolated head)";
     head.project(mixed, scores);
@@ -166,8 +176,8 @@ int main(int argc, char** argv) {
         auto ref = load_reference(argv[3]);
         const gfx900::GgufFile weights(argv[1]), ngram(argv[2]);
         auto scores = std::make_unique<std::array<float, vocab>>();
-        const bool isolated = check_isolated(weights, ref, *scores);
         auto hip = use_hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
+        const bool isolated = check_isolated(weights, ref, *scores, hip.get());
         const bool generated = check_generation(weights, ngram, ref, *scores, hip.get());
         return isolated && generated ? EXIT_SUCCESS : EXIT_FAILURE;
     } catch (const std::exception& error) {

@@ -540,6 +540,47 @@ Debian `build/openai.G5AAxqog/` contains `check-moe-prefill.cpp`,
 the comparison timings and API logs. The original Strata preset was
 verified after each window.
 
+### Resident Q6_K output projection
+
+`--hip` uploads `output.weight` once and runs its Q6_K × Q8_K projection
+on Vega. The BF16 hyper-connection mix and pinned Q8_K quantization run
+on CPU. CLI and server report 1,444,782,080 resident weight bytes across
+11 tensors, including the 417,177,600-byte head (397.852 MiB). A fresh
+server request model reused the same resident weights in the checker.
+
+The isolated probe matched 2,234,880 logits bit for bit and measured
+a median 9.611 ms on CPU and 2.271 ms on Vega, including quantization,
+launch and copies. The integrated head matched all of those logits and
+the final prefill and 32 continuation logits in each of the text and
+mixed replays. Residuals, greedy IDs, Q8_0 and BF16 checks, and OpenAI
+SDK regressions also matched.
+
+Three alternating warm fresh-process pairs used the same HIP CLI
+185/32-token workload against `1543725`. Generated text matched.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| CPU head | 16.357 / 16.177 / 16.192 | 10.013 / 10.142 / 10.152 |
+| HIP head | 16.244 / 16.284 / 16.224 | 10.847 / 10.992 / 10.843 |
+| Median throughput change | **+0.3%** | **+6.9%** |
+
+Q8_0 OCR matched the BF16 CPU reference text: 1.684 s for image
+encoding, 9.694 s for text prefill and 1.492 s for text decode.
+The two HIP SSE runs reached first text at 11.322 and 11.203 s.
+
+On the forced-input diagnostic, the HIP target took 91.529 ms per
+single-cell call and 162.265 ms per two-cell call with both logits.
+The pinned CPU draft agreed with this target on 21/32 positions. At
+that rate, a pair would need to cost less than 151.594 ms **including**
+the draft and rollback; the target pair already exceeds that budget.
+The pinned draft itself took 23.011 ms median on one thread with the
+CPU head. These timings do not measure an integrated speculative decode.
+
+Debian `build/q6-head.rHZ34HlB/results.log` records the isolated probe.
+`build/openai.afV021CR/` contains the exact and integration runners,
+`q6-head.log`, `pair-cost.log`, `profile-delta.log` and SDK logs. The
+original Strata preset was verified after all three windows.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against

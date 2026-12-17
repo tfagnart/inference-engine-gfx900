@@ -60,8 +60,9 @@ constexpr std::string_view usage =
     "\n"
     "  --models DIR   models directory (default: models)\n"
     "  --port N       TCP port on 127.0.0.1 (default: 8080)\n"
-    "  --hip          run the IQ3_XXS expert projections on the gfx900 GPU\n"
-    "                 (build with -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n";
+    "  --hip          run the IQ3_XXS expert projections and the Q6_K output head on the\n"
+    "                 gfx900 GPU (build with -DGFX900_ROCM_SDK; CPU-only builds reject\n"
+    "                 the flag)\n";
 
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -166,9 +167,8 @@ bool serve(const Options& options) {
         hip = std::make_unique<gfx900::HipExperts>();
     }
 
-    // Preload before listening: one TextModel validates the weights and uploads the
-    // IQ3_XXS experts once. Per-request models re-register the same tensor pointers
-    // and HipExperts deduplicates them, so no weight is uploaded again.
+    // Preload before listening: one TextModel validates and uploads the HIP weights.
+    // Per-request models reuse the resident tensors through the same HipExperts.
     {
         const TextModel preload(weights, shard, hip.get());
         if (hip) {

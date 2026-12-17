@@ -60,9 +60,9 @@ constexpr std::string_view usage =
     "  --image FILE      optional PNG/JPEG image placed before the prompt\n"
     "  --projector FILE  vision projector GGUF (default: DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf)\n"
     "  --tokens N        generation limit, 1..131072 (default: 128)\n"
-    "  --hip             run the IQ3_XXS expert projections and the Q8_0 vision projections\n"
-    "                    on the gfx900 GPU (build with -DGFX900_ROCM_SDK; CPU-only builds\n"
-    "                    reject the flag)\n"
+    "  --hip             run the IQ3_XXS expert projections, the Q6_K output head and the\n"
+    "                    Q8_0 vision projections on the gfx900 GPU (build with\n"
+    "                    -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
     "  -- PROMPT         one prompt; a lone prompt not starting with '-' may skip '--'\n";
 
 struct UsageError : std::runtime_error {

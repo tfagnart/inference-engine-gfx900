@@ -8,9 +8,10 @@
 
 namespace gfx900 {
 
-// Optional GPU path for the routed IQ3_XXS expert projections. The IQ3_XXS × Q8_K
-// kernel and the host-side quantization were validated against the pinned CPU dot
-// product on gfx900 (tools/reference/VEGA.md). Not copyable or movable.
+// Optional GPU path for the routed IQ3_XXS expert projections and the final Q6_K
+// output head. Both kernels and the host-side quantization were validated against
+// the pinned CPU dot product on gfx900 (tools/reference/VEGA.md). Not copyable or
+// movable.
 //
 // Construction requires a gfx900 device and the pinned AVX2/FMA ggml CPU build.
 // Use from one thread; this backend and the GGUFs must outlive the model.
@@ -35,7 +36,20 @@ public:
     void matvec(const GgufTensor& tensor, std::span<const float> input, std::span<float> output,
                 std::size_t expert);
 
-    // Resident weight bytes and tensor count after registration.
+    // Uploads the Q6_K output projection (vocab rows of model_width) once per
+    // descriptor and reserves the head scratch. Deduplicated by tensor pointer
+    // like register_weights; requires the output.weight type, shape and size.
+    void register_head(const GgufTensor& tensor);
+
+    // Projects the mixed residual: quantizes input (model_width floats) to Q8_K
+    // on the host with the pinned CPU traits, launches the validated Q6_K kernel
+    // and copies the logits back to output (vocab floats). Input and output must
+    // not overlap. Throws on invalid dimensions, non-finite input, an
+    // unregistered tensor or any HIP failure; it never falls back to the CPU.
+    void project_head(const GgufTensor& tensor, std::span<const float> input, std::span<float> output);
+
+    // Resident weight bytes and tensor count after registration; both include
+    // the output head once registered.
     std::size_t resident_bytes() const noexcept;
     std::size_t resident_tensors() const noexcept;
 

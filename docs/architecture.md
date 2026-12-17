@@ -133,11 +133,12 @@ résidu capturé, les logits sont identiques bit à bit. Sur le prompt
 court, le modèle complet reproduit les 32 identifiants gloutons de
 la référence avec et sans repacking.
 
-Avec `--hip`, le moteur copie les dix tenseurs routés `IQ3_XXS` en VRAM
-au chargement, en conservant leur disposition GGUF par expert. Le CPU
-quantifie chaque activation en `Q8_K` comme la référence épinglée. Le
-noyau Vega reproduit les huit accumulateurs FMA et la réduction AVX2 du
-Ryzen. Le routeur et les autres projections du tronc texte restent sur CPU.
+Avec `--hip`, le moteur charge en VRAM les dix tenseurs routés `IQ3_XXS`
+et la projection `output.weight` en `Q6_K`, dans leur disposition GGUF.
+Le CPU quantifie chaque activation en `Q8_K` comme la référence épinglée.
+Les noyaux Vega reproduisent les huit accumulateurs FMA et la réduction
+AVX2 du Ryzen. Le mélange final BF16, le routeur et les autres
+projections du tronc texte restent sur CPU.
 
 ## Entrée image
 

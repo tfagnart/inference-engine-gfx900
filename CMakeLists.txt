@@ -72,6 +72,21 @@ if(GFX900_LLAMA_CPP)
         target_link_libraries(gfx900-text PRIVATE "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
             "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
 
+        # Same validated kernel recipe for the Q6_K output head; the probe matched
+        # the pinned CPU dot product bit for bit on Debian (2,234,880 logits).
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_q6_head.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -isystem "${GFX900_LLAMA_CPP}/ggml/src"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q6_head.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_q6_head.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q6_head.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q6_head.hpp"
+                "${GFX900_LLAMA_CPP}/ggml/src/ggml-common.h"
+            VERBATIM)
+        target_sources(gfx900-text PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_q6_head.o")
+
         # Same validated kernel recipe for the Q8_0 vision projections; host g++
         # compiles hip_vision.cpp against the SDK headers.
         add_custom_command(

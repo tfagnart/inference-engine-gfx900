@@ -7,7 +7,7 @@
 namespace gfx900 {
 
 TextModel::TextModel(const GgufFile& weights, const GgufFile& ngram_shard, HipExperts* hip)
-    : layers_(weights, ngram_shard, 0, 40, hip), head_(weights) {
+    : layers_(weights, ngram_shard, 0, 40, hip), head_(weights, hip) {
     if (weights.tensor("token_embd.weight").shape[1] != vocab) {
         throw std::runtime_error("token embedding and logit vocabularies differ");
     }

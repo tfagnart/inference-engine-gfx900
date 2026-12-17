@@ -3,6 +3,8 @@
 #ifdef GFX900_HIP
 
 #include "hip_iq3_xxs.hpp"
+#include "hip_q6_head.hpp"
+#include "logit_head.hpp"
 
 #include "ggml-cpu.h"
 
@@ -38,6 +40,23 @@ DeviceBuffer allocate(std::size_t bytes) {
 } // namespace
 
 struct HipExperts::Impl {
+    void upload(const GgufTensor& tensor, std::size_t activation_bytes, std::size_t requested_output_bytes) {
+        if (quantized.size() < activation_bytes) {
+            auto buffer = allocate(activation_bytes);
+            quantized.resize(activation_bytes);
+            activation = std::move(buffer);
+        }
+        if (output_bytes < requested_output_bytes) {
+            output = allocate(requested_output_bytes);
+            output_bytes = requested_output_bytes;
+        }
+        const auto bytes = tensor.bytes.size();
+        DeviceBuffer buffer = allocate(bytes);
+        check(hipMemcpy(buffer.get(), tensor.bytes.data(), bytes, hipMemcpyHostToDevice), "upload " + tensor.name);
+        weights.emplace(&tensor, std::move(buffer));
+        resident_bytes += bytes;
+    }
+
     std::map<const GgufTensor*, DeviceBuffer> weights;
     DeviceBuffer activation{nullptr, hipFree};
     DeviceBuffer output{nullptr, hipFree};
@@ -86,20 +105,7 @@ void HipExperts::register_weights(const GgufTensor& tensor) {
         rows * row_bytes * experts != bytes) {
         throw std::runtime_error("unexpected IQ3_XXS expert tensor size: " + tensor.name);
     }
-    const std::size_t activation_bytes = ggml_row_size(GGML_TYPE_Q8_K, width);
-    if (impl_->quantized.size() < activation_bytes) {
-        auto activation = allocate(activation_bytes);
-        impl_->quantized.resize(activation_bytes);
-        impl_->activation = std::move(activation);
-    }
-    if (impl_->output_bytes < rows * sizeof(float)) {
-        impl_->output = allocate(rows * sizeof(float));
-        impl_->output_bytes = rows * sizeof(float);
-    }
-    DeviceBuffer buffer = allocate(bytes);
-    check(hipMemcpy(buffer.get(), tensor.bytes.data(), bytes, hipMemcpyHostToDevice), "upload " + tensor.name);
-    impl_->weights.emplace(&tensor, std::move(buffer));
-    impl_->resident_bytes += bytes;
+    impl_->upload(tensor, ggml_row_size(GGML_TYPE_Q8_K, width), rows * sizeof(float));
 }
 
 void HipExperts::matvec(const GgufTensor& tensor, std::span<const float> input, std::span<float> output,
@@ -137,6 +143,49 @@ void HipExperts::matvec(const GgufTensor& tensor, std::span<const float> input, 
           "read IQ3_XXS");
 }
 
+void HipExperts::register_head(const GgufTensor& tensor) {
+    if (tensor.type != GGML_TYPE_Q6_K || tensor.shape.size() != 2 || tensor.shape[0] != model_width ||
+        tensor.shape[1] != vocab) {
+        throw std::runtime_error("register_head expects the Q6_K output projection: " + tensor.name);
+    }
+    if (impl_->weights.contains(&tensor)) return;
+    const std::size_t row_bytes = ggml_row_size(GGML_TYPE_Q6_K, static_cast<int>(model_width));
+    if (tensor.bytes.size() != vocab * row_bytes) {
+        throw std::runtime_error("unexpected output projection size: " + tensor.name);
+    }
+    impl_->upload(tensor, ggml_row_size(GGML_TYPE_Q8_K, static_cast<int>(model_width)), vocab * sizeof(float));
+}
+
+void HipExperts::project_head(const GgufTensor& tensor, std::span<const float> input,
+                             std::span<float> output) {
+    if (tensor.type != GGML_TYPE_Q6_K || tensor.shape.size() != 2 || tensor.shape[0] != model_width ||
+        tensor.shape[1] != vocab || input.size() != model_width || output.size() != vocab) {
+        throw std::runtime_error("invalid HIP head dimensions: " + tensor.name);
+    }
+    if (!std::ranges::all_of(input, [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("non-finite HIP head input: " + tensor.name);
+    }
+    const auto found = impl_->weights.find(&tensor);
+    if (found == impl_->weights.end()) {
+        throw std::runtime_error("unregistered head tensor: " + tensor.name);
+    }
+
+    const std::size_t activation_bytes = ggml_row_size(GGML_TYPE_Q8_K, static_cast<int>(model_width));
+    const auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+    if (!quantize) {
+        throw std::runtime_error("missing CPU Q8_K quantizer: " + tensor.name);
+    }
+    quantize(input.data(), impl_->quantized.data(), static_cast<int>(model_width));
+
+    check(hipMemcpy(impl_->activation.get(), impl_->quantized.data(), activation_bytes, hipMemcpyHostToDevice),
+          "upload head Q8_K");
+    check(launch_q6_head_matvec(found->second.get(), impl_->activation.get(),
+                                static_cast<float*>(impl_->output.get()), vocab),
+          "launch Q6_K head");
+    check(hipMemcpy(output.data(), impl_->output.get(), vocab * sizeof(float), hipMemcpyDeviceToHost),
+          "read Q6_K head");
+}
+
 std::size_t HipExperts::resident_bytes() const noexcept {
     return impl_->resident_bytes;
 }
@@ -172,6 +221,14 @@ void HipExperts::register_weights(const GgufTensor&) {
 }
 
 void HipExperts::matvec(const GgufTensor&, std::span<const float>, std::span<float>, std::size_t) {
+    throw std::runtime_error("this build has no HIP runtime");
+}
+
+void HipExperts::register_head(const GgufTensor&) {
+    throw std::runtime_error("this build has no HIP runtime");
+}
+
+void HipExperts::project_head(const GgufTensor&, std::span<const float>, std::span<float>) {
     throw std::runtime_error("this build has no HIP runtime");
 }
 
