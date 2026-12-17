@@ -36,7 +36,7 @@ public:
 
     // Process cells in sequence order within each layer. rows holds one residual per token.
     // Two empty spans are a no-op; differing sizes are rejected before mutation.
-    // If alive is supplied and returns false between cells, throws; discard the sequence.
+    // Checks alive between attention cells and feed-forward batches; discard the sequence on cancellation.
     void prefill(std::span<const std::uint32_t> tokens, std::span<ResidualStreams> rows,
                  const std::function<bool()>& alive = {});
 

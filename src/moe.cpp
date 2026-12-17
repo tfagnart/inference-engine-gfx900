@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <exception>
 #include <numeric>
+#include <utility>
+#include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -50,6 +52,47 @@ void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down
     project(down, id, gated, output, experts);
 }
 
+// Top-8 routing shared by step and prefill so both keep identical ids, ties and weights.
+struct Route {
+    ExpertIds chosen{};
+    std::array<float, std::tuple_size_v<ExpertIds>> weights{};
+};
+
+Route route(const GgufTensor& router, std::span<const float, model_width> input) {
+    std::array<float, expert_count> probabilities;
+    cpu_matvec(router, input, probabilities);
+    if (!std::ranges::all_of(probabilities, [](float logit) { return std::isfinite(logit); })) {
+        throw std::runtime_error("non-finite expert routing logit");
+    }
+    // Round all router probabilities before selecting and renormalizing the top eight.
+    cpu_softmax(probabilities);
+    std::array<std::size_t, expert_count> order;
+    std::iota(order.begin(), order.end(), 0);
+    Route out;
+    std::partial_sort_copy(order.begin(), order.end(), out.chosen.begin(), out.chosen.end(),
+                           [&probabilities](std::size_t a, std::size_t b) {
+                               return probabilities[a] == probabilities[b]
+                                   ? a < b : probabilities[a] > probabilities[b];
+                           });
+
+    // Match ggml_sum_rows and the graph's clamp before F32 division.
+    double sum = 0;
+    for (const auto id : out.chosen) {
+        sum += probabilities[id];
+    }
+    const float denominator = std::max(static_cast<float>(sum), 0x1p-14f);
+    for (std::size_t k = 0; k < out.chosen.size(); ++k) {
+        out.weights[k] = probabilities[out.chosen[k]] / denominator;
+    }
+    return out;
+}
+
+void add_scaled(std::span<float, model_width> mixed, std::span<const float, model_width> values, float weight) {
+    for (std::size_t i = 0; i < model_width; ++i) {
+        mixed[i] += weight * values[i];
+    }
+}
+
 } // namespace
 
 Moe::Moe(const GgufFile& weights, std::size_t layer, [[maybe_unused]] HipExperts* experts)
@@ -87,37 +130,10 @@ Moe::Moe(const GgufFile& weights, std::size_t layer, [[maybe_unused]] HipExperts
 }
 
 ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, model_width> output) const {
-    std::array<float, expert_count> probabilities;
-    cpu_matvec(router_, input, probabilities);
-    if (!std::ranges::all_of(probabilities, [](float logit) { return std::isfinite(logit); })) {
-        throw std::runtime_error("non-finite expert routing logit");
-    }
-    // Round all router probabilities before selecting and renormalizing the top eight.
-    cpu_softmax(probabilities);
-    std::array<std::size_t, expert_count> order;
-    std::iota(order.begin(), order.end(), 0);
-    ExpertIds chosen;
-    std::partial_sort_copy(order.begin(), order.end(), chosen.begin(), chosen.end(),
-                           [&probabilities](std::size_t a, std::size_t b) {
-                               return probabilities[a] == probabilities[b]
-                                   ? a < b : probabilities[a] > probabilities[b];
-                           });
-
-    // Match ggml_sum_rows and the graph's clamp before F32 division.
-    double sum = 0;
-    for (const auto id : chosen) {
-        sum += probabilities[id];
-    }
-    const float denominator = std::max(static_cast<float>(sum), 0x1p-14f);
+    const Route routing = route(router_, input);
 
     // input may alias output, so accumulate locally and copy once at the end.
-    std::array<float, model_width> result, mixed{};
-    const auto accumulate = [&](std::size_t id, const std::array<float, model_width>& values) {
-        const float weight = probabilities[id] / denominator;
-        for (std::size_t j = 0; j < model_width; ++j) {
-            mixed[j] += weight * values[j];
-        }
-    };
+    std::array<float, model_width> mixed{};
 #ifdef _OPENMP
     // Blocks with an uploaded tensor share HIP scratch; only CPU blocks fan out.
     const int threads = std::min(omp_get_max_threads(), 6);
@@ -128,7 +144,7 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
         #pragma omp parallel for num_threads(threads) schedule(static)
         for (std::size_t k = 0; k < routed; ++k) {
             try {
-                expert(expert_gate_, expert_up_, expert_down_, chosen[k], input, expert_out[k], nullptr);
+                expert(expert_gate_, expert_up_, expert_down_, routing.chosen[k], input, expert_out[k], nullptr);
             } catch (...) {
                 failures[k] = std::current_exception();
             }
@@ -136,26 +152,131 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
         // Keep the original accumulation order and propagate errors on the caller thread.
         for (std::size_t k = 0; k < routed; ++k) {
             if (failures[k]) std::rethrow_exception(failures[k]);
-            accumulate(chosen[k], expert_out[k]);
+            add_scaled(mixed, expert_out[k], routing.weights[k]);
         }
     } else
 #endif
     {
-        for (const auto id : chosen) {
-            expert(expert_gate_, expert_up_, expert_down_, id, input, result, experts_);
-            accumulate(id, result);
+        std::array<float, model_width> result;
+        for (std::size_t k = 0; k < std::tuple_size_v<ExpertIds>; ++k) {
+            expert(expert_gate_, expert_up_, expert_down_, routing.chosen[k], input, result, experts_);
+            add_scaled(mixed, result, routing.weights[k]);
         }
     }
+    add_shared(input, mixed);
+    std::ranges::copy(mixed, output.begin());
+    return routing.chosen;
+}
+
+void Moe::add_shared(std::span<const float, model_width> input, std::span<float, model_width> mixed) const {
     // The shared expert is not IQ3_XXS and never leaves the CPU.
+    std::array<float, model_width> result;
     expert(shared_gate_, shared_up_, shared_down_, 0, input, result, nullptr);
     std::array<float, 1> shared_gate;
     cpu_matvec(shared_router_, input, shared_gate);
-    const float weight = sigmoid(shared_gate[0]);
-    for (std::size_t i = 0; i < model_width; ++i) {
-        mixed[i] += weight * result[i];
+    add_scaled(mixed, result, sigmoid(shared_gate[0]));
+}
+
+void Moe::prefill(std::span<std::array<float, model_width>> rows) const {
+    if (rows.empty()) {
+        return;
     }
-    std::ranges::copy(mixed, output.begin());
-    return chosen;
+    if (rows.size() == 1 || !groups_prefill()) {
+        // Lone rows and blocks sharing HIP scratch stay on the sequential step path.
+        for (auto& row : rows) {
+            step(row, row);
+        }
+        return;
+    }
+    constexpr std::size_t routed = std::tuple_size_v<ExpertIds>;
+
+    // Route every row first; the router matrix is shared, so this stays sequential.
+    std::vector<Route> routes(rows.size());
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        routes[r] = route(router_, rows[r]);
+    }
+
+    // Keep an expert's projections adjacent to reuse its weights.
+    std::array<std::size_t, expert_count + 1> start{};
+    for (const auto& row : routes) {
+        for (const auto id : row.chosen) {
+            ++start[id + 1];
+        }
+    }
+    std::vector<std::size_t> used;
+    used.reserve(expert_count);
+    for (std::size_t e = 0; e < expert_count; ++e) {
+        if (start[e + 1] != 0) {
+            used.push_back(e);
+        }
+        start[e + 1] += start[e];
+    }
+    auto cursor = start;
+    std::vector<std::pair<std::size_t, std::size_t>> entries(rows.size() * routed);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        for (std::size_t k = 0; k < routed; ++k) {
+            const std::size_t e = routes[r].chosen[k];
+            entries[cursor[e]++] = {r, k};
+        }
+    }
+
+    // One scratch block per (row, rank); no per-projection allocation.
+    std::vector<std::array<float, model_width>> scratch(rows.size() * routed);
+    const auto project_groups = [&](std::size_t g) {
+        const std::size_t id = used[g];
+        for (std::size_t s = start[id]; s < start[id + 1]; ++s) {
+            const auto [r, k] = entries[s];
+            expert(expert_gate_, expert_up_, expert_down_, id, rows[r], scratch[r * routed + k], nullptr);
+        }
+    };
+#ifdef _OPENMP
+    // Groups touch disjoint scratch slots, so a static fan-out by expert is race-free.
+    const int threads = std::min(omp_get_max_threads(), 6);
+    if (threads > 1 && !omp_in_parallel()) {
+        std::vector<std::exception_ptr> failures(used.size());
+        #pragma omp parallel for num_threads(threads) schedule(static)
+        for (std::size_t g = 0; g < used.size(); ++g) {
+            try {
+                project_groups(g);
+            } catch (...) {
+                failures[g] = std::current_exception();
+            }
+        }
+        // Propagate on the caller thread, in expert order.
+        for (const auto& failure : failures) {
+            if (failure) std::rethrow_exception(failure);
+        }
+    } else
+#endif
+    {
+        for (std::size_t g = 0; g < used.size(); ++g) {
+            project_groups(g);
+        }
+    }
+
+    // Accumulate in the original rank order so F32 results stay bit-identical to step.
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        std::array<float, model_width> mixed{};
+        for (std::size_t k = 0; k < routed; ++k) {
+            add_scaled(mixed, scratch[r * routed + k], routes[r].weights[k]);
+        }
+        add_shared(rows[r], mixed);
+        std::ranges::copy(mixed, rows[r].begin());
+    }
+}
+
+void Moe::prefill(const HyperConnection& mixer, std::span<ResidualStreams> rows) const {
+    std::vector<std::array<float, model_width>> input(rows.size());
+    std::vector<std::array<float, residual_count>> injection(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto mixed = mixer.mix(rows[i]);
+        input[i] = mixed.input;
+        injection[i] = mixed.inject_logits;
+    }
+    prefill(input);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        HyperConnection::combine(rows[i], input[i], injection[i]);
+    }
 }
 
 } // namespace gfx900

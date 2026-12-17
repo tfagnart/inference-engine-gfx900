@@ -12,6 +12,9 @@ public:
     LinearLayer(const GgufFile& weights, std::size_t layer, HipExperts* experts = nullptr);
 
     void step(ResidualStreams& residual);
+    void attend(ResidualStreams& residual);
+    bool groups_prefill() const noexcept { return moe_.groups_prefill(); }
+    void prefill_ffn(std::span<ResidualStreams> rows) const { moe_.prefill(ffn_, rows); }
 
 private:
     HyperConnection attn_, ffn_;

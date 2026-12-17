@@ -501,10 +501,44 @@ text prefill and 1.623 s for text decode.
 OpenAI SDK tests passed in both builds, including SSE `[DONE]`,
 request isolation and cancellation during prefill. The two 185/32
 HIP streaming requests delivered first text at 12.076 and 12.024 s.
-Logs and commands are in Debian `build/openai.8FnWGU1M/`
+Logs and commands are in Debian `build/openai.x8LY17L8/`
 (`run-prefill-integration.sh`, `openai-{cpu,hip}/`) and
 `build/openai.8FnWGU1M/` (`check-prefill.cpp`, `prefill-{cpu,hip}.log`).
 The original Strata preset was verified after both windows.
+
+### CPU expert grouping during prefill
+
+CPU-only blocks process attention in cell order, then evaluate routed FFN
+projections grouped by expert ID. Each cell still accumulates the same
+top eight in rank order, then adds its shared expert. Blocks with HIP
+projections and one-cell batches keep the per-cell path.
+
+Isolated checks across all 40 blocks matched 3,604,480 F32 values
+bit for bit per build at batch widths 1, 3, 8 and 32. The 120 single-cell
+checks also matched the original expert IDs and 245,760 F32 values per
+build. The CPU and HIP 185/32 replay matched every residual and checked
+logit bitwise in plain text and after the Q8_0 image prefix with QSA
+budget eight.
+
+Three alternating warm fresh-process pairs used the same HIP CLI
+command as above, this time against `8cf85a6`. Generated text matched.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Before | 14.943 / 15.235 / 15.235 | 9.890 / 10.073 / 10.058 |
+| CPU expert grouping | 16.155 / 16.232 / 16.090 | 10.095 / 10.075 / 10.031 |
+| Median throughput change | **+6.0%** | **+0.2%** |
+
+Q8_0 OCR matched the reference, with 1.704 s for the image, 9.850 s
+for text prefill and 1.627 s for text decode. Both builds passed the
+OpenAI SDK tests, including SSE cancellation during prefill. The two
+185/32 HIP SSE runs reached first text at 11.308 and 11.352 s.
+
+Debian `build/openai.G5AAxqog/` contains `check-moe-prefill.cpp`,
+`run-moe-prefill.sh` and `moe-prefill-{cpu,hip}.log`.
+`build/openai.6q2EMrRB/` contains the exact and integration runners,
+the comparison timings and API logs. The original Strata preset was
+verified after each window.
 
 ## Standalone Q8_0 vision projections
 

@@ -18,6 +18,9 @@ public:
                 HipExperts* experts = nullptr);
 
     void step(ResidualStreams& residual, const RopePosition* rope_position = nullptr);
+    void attend(ResidualStreams& residual, const RopePosition* rope_position);
+    bool groups_prefill() const noexcept { return moe_.groups_prefill(); }
+    void prefill_ffn(std::span<ResidualStreams> rows) const { moe_.prefill(ffn_, rows); }
 
 private:
     HyperConnection attn_, ffn_;

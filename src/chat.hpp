@@ -38,7 +38,7 @@ public:
 
     // Runs the whole profile; optional image rows step between before and after.
     // Times prefill and returns the first candidate token. alive(), when given, is
-    // checked between cells so a long prefill can be cancelled; it throws if false.
+    // checked throughout prefill so a long request can be cancelled; it throws if false.
     std::uint32_t prefill(const ChatPrompt& prompt, std::span<const float> image = {},
                           std::size_t image_nx = 0, std::size_t image_ny = 0,
                           std::function<bool()> alive = {});

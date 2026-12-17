@@ -164,17 +164,30 @@ void TextLayers::prefill(std::span<const std::uint32_t> tokens, std::span<Residu
     }
 
     std::array<float, model_width> ngram_values;
-    for (std::size_t layer = 0; layer < layers_.size(); ++layer) {
-        for (std::size_t i = 0; i < count; ++i) {
-            cancelled();
-            if (layer == 1) {
-                ngram_.gather(ngram_.rows(tokens[i], std::span(previous_).last(previous_count_)), ngram_values);
-                ple_.step(ngram_values, rows[i]);
-                remember(tokens[i]);
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        std::visit([&](auto& layer) {
+            const bool grouped = count > 1 && layer.groups_prefill();
+            for (std::size_t i = 0; i < count; ++i) {
+                cancelled();
+                if (index == 1) {
+                    ngram_.gather(ngram_.rows(tokens[i], std::span(previous_).last(previous_count_)), ngram_values);
+                    ple_.step(ngram_values, rows[i]);
+                    remember(tokens[i]);
+                }
+                if constexpr (std::is_same_v<std::decay_t<decltype(layer)>, SparseLayer>) {
+                    const auto rope = compact_rope(position_ + i);
+                    if (grouped) layer.attend(rows[i], rope ? &*rope : nullptr);
+                    else layer.step(rows[i], rope ? &*rope : nullptr);
+                } else {
+                    if (grouped) layer.attend(rows[i]);
+                    else layer.step(rows[i]);
+                }
             }
-            const auto rope = compact_rope(position_ + i);
-            run_layer(layer, rows[i], rope ? &*rope : nullptr);
-        }
+            if (grouped) {
+                cancelled();
+                layer.prefill_ffn(rows);
+            }
+        }, layers_[index]);
     }
     position_ += count;
 }
