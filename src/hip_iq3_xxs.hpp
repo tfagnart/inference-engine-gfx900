@@ -7,7 +7,7 @@
 namespace gfx900 {
 
 // Standalone HIP kernel: IQ3_XXS weights dotted against host-side Q8_K activations,
-// reproducing the pinned ggml CPU reference ggml_vec_dot_iq3_xxs_q8_K_generic.
+// reproducing the pinned ggml CPU AVX2/FMA dot product ggml_vec_dot_iq3_xxs_q8_K.
 //
 // weights:    rows IQ3_XXS weight rows already resident on the GPU in native GGUF
 //             order; each row holds width / 256 block_iq3_xxs blocks back to back.

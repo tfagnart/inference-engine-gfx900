@@ -5,8 +5,10 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -63,10 +65,12 @@ void compare(const gfx900::GgufTensor& tensor, std::size_t expert) {
         check_hip(hipMemcpy(actual.data(), out, output_bytes, hipMemcpyDeviceToHost), "read IQ3_XXS");
         for (std::size_t i = 0; i < rows; ++i) {
             const double error = std::abs(static_cast<double>(actual[i]) - expected[i]);
-            if (!std::isfinite(error) || error > 5e-6 + 2e-6 * std::abs(expected[i])) {
+            const auto cpu_bits = std::bit_cast<std::uint32_t>(expected[i]);
+            const auto gpu_bits = std::bit_cast<std::uint32_t>(actual[i]);
+            if (!std::isfinite(error) || cpu_bits != gpu_bits) {
                 throw std::runtime_error(tensor.name + " expert " + std::to_string(expert)
                     + " trial " + std::to_string(trial) + " row " + std::to_string(i)
-                    + ": CPU=" + std::to_string(expected[i]) + ", HIP=" + std::to_string(actual[i]));
+                    + ": CPU bits=" + std::to_string(cpu_bits) + ", HIP bits=" + std::to_string(gpu_bits));
             }
             max = std::max(max, error);
             sse += error * error;
@@ -105,6 +109,17 @@ int main(int argc, char** argv) try {
         }
         for (const std::size_t expert : {0, 7, 255}) compare(tensor, expert);
     }
+
+    // Keep three GGUF blocks from each of 37 rows to exercise a partial wavefront.
+    const auto& tensor = weights.tensor("blk.13.ffn_gate_exps.weight");
+    constexpr std::size_t width = 3 * 256, rows = 37;
+    const auto original_stride = ggml_row_size(GGML_TYPE_IQ3_XXS, tensor.shape[0]);
+    const auto stride = ggml_row_size(GGML_TYPE_IQ3_XXS, width);
+    std::vector<std::byte> packed(rows * stride);
+    for (std::size_t row = 0; row < rows; ++row) {
+        std::copy_n(tensor.bytes.data() + row * original_stride, stride, packed.data() + row * stride);
+    }
+    compare({tensor.name + ".slice", {width, rows, 1}, tensor.type, packed}, 0);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "hip-iq3-xxs: " << error.what() << '\n';

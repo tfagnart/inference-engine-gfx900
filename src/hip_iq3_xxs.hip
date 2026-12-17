@@ -1,9 +1,8 @@
 #include "hip_iq3_xxs.hpp"
 
 // Portions derived from ggml's IQ3_XXS dot products against Q8_K activations:
-// ggml/src/ggml-cpu/quants.c (ggml_vec_dot_iq3_xxs_q8_K_generic), the AVX variant in
-// ggml/src/ggml-cpu/arch/x86/quants.c, and the iq3xxs_grid, ksigns_iq2xs and
-// kmask_iq2xs tables from ggml/src/ggml-common.h.
+// ggml/src/ggml-cpu/arch/x86/quants.c (AVX2) and the iq3xxs_grid, ksigns_iq2xs
+// and kmask_iq2xs tables from ggml/src/ggml-common.h.
 // Copyright (c) 2023-2026 The ggml authors
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -27,6 +26,7 @@
 // Source: https://github.com/ggml-org/llama.cpp/tree/ad4b0a3092d6ceec471ec6c973adbba817380351/ggml/src
 
 #include <hip/hip_runtime.h>
+#include <cmath>
 #include <limits>
 
 // ggml-common.h from the pinned checkout (same commit) must be on the include path.
@@ -41,74 +41,59 @@
 namespace gfx900 {
 namespace {
 
-constexpr unsigned kWavefront = 64;
-constexpr std::size_t kMaxGridRows = std::numeric_limits<std::uint32_t>::max() / kWavefront;
+constexpr std::size_t kWavefront = 64;
+constexpr std::size_t kLanesPerRow = 8;
+constexpr std::size_t kMaxRows = std::numeric_limits<std::uint32_t>::max() / kWavefront * kLanesPerRow;
 static_assert(sizeof(block_iq3_xxs) == 98 && sizeof(block_q8_K) == 292 && QK_K == 256);
 
-// One wavefront per row. Each chunk of 64 blocks computes its float terms
-// d * bsum in parallel (exact integer bsum per block, like the CPU reference),
-// then lane 0 folds the chunk into one running sum in block order, so the float
-// chain matches ggml_vec_dot_iq3_xxs_q8_K_generic bit-for-bit at any width.
-// shortcut: for fewer than 64 blocks per row the extra lanes idle; split blocks
-// across lanes if low-block-count occupancy ever matters.
+// Eight lanes per row mirror the pinned AVX2 dot: each lane accumulates
+// one quartet per subgroup, with an exact integer sum and one FMA per block.
+// Rows past the end repeat the last row to keep the wavefront converged.
 __global__ void iq3_xxs_matvec_kernel(const block_iq3_xxs* __restrict__ weights,
                                       const block_q8_K* __restrict__ activation,
-                                      float* __restrict__ output, std::size_t blocks_per_row) {
-    __shared__ float partial[kWavefront];
+                                      float* __restrict__ output, std::size_t rows,
+                                      std::size_t blocks_per_row) {
+    const std::size_t lane = threadIdx.x;
+    const std::size_t row = static_cast<std::size_t>(blockIdx.x) * kLanesPerRow + lane / kLanesPerRow;
+    const std::size_t row_data = row < rows ? row : rows - 1;
+    const int k = static_cast<int>(lane % kLanesPerRow);
 
-    const std::size_t row = blockIdx.x;
-    const std::size_t tid = threadIdx.x;
-    float sumf = 0.f; // only lane 0 advances it
+    float accum = 0.f; // per-lane AVX2 accumulator chain
+    for (std::size_t blk = 0; blk < blocks_per_row; ++blk) {
+        const block_iq3_xxs* w = weights + row_data * blocks_per_row + blk;
+        const block_q8_K* a = activation + blk;
 
-    for (std::size_t base = 0; base < blocks_per_row; base += kWavefront) {
-        float term = 0.f;
-        const std::size_t blk = base + tid;
-        if (blk < blocks_per_row) {
-            const block_iq3_xxs* w = weights + row * blocks_per_row + blk;
-            const block_q8_K* a = activation + blk;
+        int32_t sumi = 0;
+        for (int sub = 0; sub < QK_K / 32; ++sub) {
+            // Blocks are only 2-byte aligned: assemble the scale/signs word byte-wise.
+            const uint8_t* gas = w->qs + QK_K / 4 + 4 * static_cast<std::size_t>(sub);
+            const uint32_t aux32 = static_cast<uint32_t>(gas[0])
+                                 | (static_cast<uint32_t>(gas[1]) << 8)
+                                 | (static_cast<uint32_t>(gas[2]) << 16)
+                                 | (static_cast<uint32_t>(gas[3]) << 24);
+            const uint8_t q3 = w->qs[8 * static_cast<std::size_t>(sub) + static_cast<std::size_t>(k)];
+            const int8_t* q8 = a->qs + 32 * static_cast<std::size_t>(sub) + 4 * static_cast<std::size_t>(k);
 
-            int32_t bsum = 0;
-            for (int sub = 0; sub < QK_K / 32; ++sub) {
-                // Blocks are only 2-byte aligned: assemble the scale/signs word byte-wise.
-                const uint8_t* gas = w->qs + QK_K / 4 + 4 * static_cast<std::size_t>(sub);
-                const uint32_t aux32 = static_cast<uint32_t>(gas[0])
-                                     | (static_cast<uint32_t>(gas[1]) << 8)
-                                     | (static_cast<uint32_t>(gas[2]) << 16)
-                                     | (static_cast<uint32_t>(gas[3]) << 24);
-                const uint8_t* q3 = w->qs + 8 * static_cast<std::size_t>(sub);
-                const int8_t* q8 = a->qs + 32 * static_cast<std::size_t>(sub);
-
-                int32_t sumi = 0;
-                for (int l = 0; l < 4; ++l) {
-                    const uint32_t grid1 = iq3xxs_grid[q3[2 * l + 0]];
-                    const uint32_t grid2 = iq3xxs_grid[q3[2 * l + 1]];
-                    const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
-                    const int8_t* q8l = q8 + 8 * l;
-                    for (int j = 0; j < 4; ++j) {
-                        sumi += static_cast<uint8_t>(grid1 >> (8 * j)) * q8l[j]
-                              * ((signs & kmask_iq2xs[j]) ? -1 : 1);
-                        sumi += static_cast<uint8_t>(grid2 >> (8 * j)) * q8l[j + 4]
-                              * ((signs & kmask_iq2xs[j + 4]) ? -1 : 1);
-                    }
-                }
-                bsum += sumi * static_cast<int32_t>(2 * (aux32 >> 28) + 1); // integer ls scale
+            const uint32_t grid = iq3xxs_grid[q3];
+            const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * (k >> 1))) & 127];
+            int32_t part = 0;
+            for (int j = 0; j < 4; ++j) {
+                part += static_cast<uint8_t>(grid >> (8 * j)) * q8[j]
+                      * ((signs & kmask_iq2xs[(k & 1) * 4 + j]) ? -1 : 1);
             }
-
-            const float d = __half2float(w->d) * a->d;
-            term = d * static_cast<float>(bsum);
+            sumi += part * static_cast<int32_t>(2 * (aux32 >> 28) + 1); // integer ls scale
         }
 
-        partial[tid] = term;
-        __syncthreads();
-        if (tid == 0) {
-            std::size_t count = kWavefront;
-            if (base + count > blocks_per_row) count = blocks_per_row - base;
-            for (std::size_t i = 0; i < count; ++i) sumf += partial[i];
-        }
-        __syncthreads();
+        const float d = __half2float(w->d) * a->d; // rounded before the FMA, like the CPU
+        accum = fmaf(d, static_cast<float>(sumi), accum);
     }
 
-    if (tid == 0) output[row] = 0.25f * sumf;
+    // hsum_float_8 reduction, then the 0.25f scale of the pinned dot product.
+    accum += __shfl_xor(accum, 4, static_cast<int>(kLanesPerRow));
+    accum += __shfl_xor(accum, 2, static_cast<int>(kLanesPerRow));
+    accum += __shfl_xor(accum, 1, static_cast<int>(kLanesPerRow));
+
+    if (row < rows && k == 0) output[row] = 0.25f * accum;
 }
 
 } // namespace
@@ -119,12 +104,13 @@ hipError_t launch_iq3_xxs_matvec(const void* weights, const void* activation, fl
     if (rows == 0 || width == 0 || width % QK_K != 0) return hipErrorInvalidValue;
     std::size_t blocks_per_row = width / QK_K;
     constexpr auto max_bytes = std::numeric_limits<std::ptrdiff_t>::max();
-    if (rows > kMaxGridRows || blocks_per_row > max_bytes / sizeof(block_iq3_xxs) / rows ||
+    if (rows > kMaxRows || blocks_per_row > max_bytes / sizeof(block_iq3_xxs) / rows ||
         blocks_per_row > max_bytes / sizeof(block_q8_K)) return hipErrorInvalidValue;
 
-    void* args[] = {&weights, &activation, &output, &blocks_per_row};
+    const unsigned row_groups = static_cast<unsigned>((rows + kLanesPerRow - 1) / kLanesPerRow);
+    void* args[] = {&weights, &activation, &output, &rows, &blocks_per_row};
     return hipLaunchKernel(reinterpret_cast<const void*>(iq3_xxs_matvec_kernel),
-                           dim3(static_cast<unsigned>(rows)), dim3(kWavefront), args, 0, stream);
+                           dim3(row_groups), dim3(static_cast<unsigned>(kWavefront)), args, 0, stream);
 }
 
 } // namespace gfx900
