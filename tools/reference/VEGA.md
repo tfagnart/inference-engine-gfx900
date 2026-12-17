@@ -627,6 +627,48 @@ width 2; it was not reproduced in the five runs above (all exact) or in
 `run-delta-replay.sh`. The original Strata preset was verified after
 each window.
 
+### Mixed-block CPU expert projections
+
+Five routed MoE blocks mix CPU expert formats with uploaded IQ3_XXS
+tensors: blocks 8, 10 and 26 run gate/up on CPU and down on Vega;
+blocks 13 and 34 run gate/up on Vega and down on CPU. `Moe::step` now
+splits their gate/up and down phases and runs CPU projections across
+the eight routed experts with up to six OpenMP threads, while HIP calls
+remain serial on the caller thread because they share scratch. The
+expert arithmetic, SiLU gating, accumulation order and final output
+copy are unchanged.
+
+Debian Release CPU and HIP builds passed `-Werror` and CTest. At
+`OMP_NUM_THREADS=1` and `6`, 120 `Moe::step` calls across all 40
+layers in both builds matched the archived `4d901d1` binaries bit for
+bit: identical expert IDs and all 245,760 F32 outputs. Full text and
+mixed 185/32 replays matched `4d901d1` bit for bit across 80,351,232
+bytes of residuals, head mixes and logits (SHA-256
+`25e6a83be2e62e0417aa2144ec9d706a0e5e64e1b460472fbbb724c9929125d5`
+for CPU and HIP). Head, Q8_0/BF16 projector and OpenAI SDK regressions
+also matched, including cancellation.
+
+Three alternating warm fresh-process pairs against `0ae3011` used the
+HIP CLI 185/32-token workload with `OMP_NUM_THREADS=6`.
+
+| HIP CLI | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Before (`0ae3011`) | 17.474 / 17.350 / 17.580 | 11.392 / 11.416 / 11.388 |
+| Mixed CPU projections parallel | 18.712 / 18.928 / 18.822 | 11.773 / 11.813 / 11.795 |
+| Median throughput change | **+7.7%** | **+3.5%** |
+
+Q8_0 OCR matched the BF16 CPU reference text: 1.683 s for image
+encoding, 8.836 s for text prefill and 1.397 s for text decode.
+HIP SSE reached first text at 9.771 and 9.805 s on the 185/32 workload.
+
+The updated forced HIP pair takes 84.820 ms for one cell and 147.727 ms
+for two cells. At 21/32 agreement with the pinned CPU draft, the
+break-even budget is 140.484 ms, still 7.243 ms below the pair cost.
+
+Debian `build/openai.LC2NRPTN/` holds both builds, validation logs,
+exact dumps and pair runs. The original Strata preset was verified
+after each hardware window.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against

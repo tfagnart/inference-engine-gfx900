@@ -39,6 +39,16 @@ void project(const GgufTensor& weights, std::size_t id, std::span<const float> i
     cpu_matvec(weights, input, output, id);
 }
 
+#ifdef GFX900_HIP
+[[maybe_unused]] bool runs_on_hip(const GgufTensor& weights, HipExperts* experts) {
+    return experts != nullptr && HipExperts::supports(weights);
+}
+#else
+[[maybe_unused]] bool runs_on_hip(const GgufTensor&, HipExperts*) {
+    return false;
+}
+#endif
+
 void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down, std::size_t id,
             std::span<const float, model_width> input, std::span<float, model_width> output,
             HipExperts* experts) {
@@ -135,7 +145,7 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
     // input may alias output, so accumulate locally and copy once at the end.
     std::array<float, model_width> mixed{};
 #ifdef _OPENMP
-    // Blocks with an uploaded tensor share HIP scratch; only CPU blocks fan out.
+    // Blocks with an uploaded tensor share HIP scratch; only CPU projections fan out.
     const int threads = std::min(omp_get_max_threads(), 6);
     if (experts_ == nullptr && threads > 1) {
         constexpr std::size_t routed = std::tuple_size_v<ExpertIds>;
@@ -153,6 +163,70 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
         for (std::size_t k = 0; k < routed; ++k) {
             if (failures[k]) std::rethrow_exception(failures[k]);
             add_scaled(mixed, expert_out[k], routing.weights[k]);
+        }
+    } else if (experts_ != nullptr && threads > 1) {
+        // Mixed blocks: HIP calls stay on the caller thread (shared scratch), but CPU
+        // projections fan out; split into a gate/up phase and a down phase to allow it.
+        constexpr std::size_t routed = std::tuple_size_v<ExpertIds>;
+        const bool gate_hip = runs_on_hip(expert_gate_, experts_);
+        const bool up_hip = runs_on_hip(expert_up_, experts_);
+        const bool down_hip = runs_on_hip(expert_down_, experts_);
+
+        std::array<std::array<float, expert_width>, routed> gated{};
+        if (gate_hip || up_hip) {
+            std::array<float, expert_width> lifted;
+            for (std::size_t k = 0; k < routed; ++k) {
+                project(expert_gate_, routing.chosen[k], input, gated[k], experts_);
+                project(expert_up_, routing.chosen[k], input, lifted, experts_);
+                cpu_silu(gated[k]);
+                for (std::size_t i = 0; i < expert_width; ++i) {
+                    gated[k][i] *= lifted[i];
+                }
+            }
+        } else {
+            std::array<std::exception_ptr, routed> failures{};
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (std::size_t k = 0; k < routed; ++k) {
+                try {
+                    std::array<float, expert_width> lifted;
+                    project(expert_gate_, routing.chosen[k], input, gated[k], nullptr);
+                    project(expert_up_, routing.chosen[k], input, lifted, nullptr);
+                    cpu_silu(gated[k]);
+                    for (std::size_t i = 0; i < expert_width; ++i) {
+                        gated[k][i] *= lifted[i];
+                    }
+                } catch (...) {
+                    failures[k] = std::current_exception();
+                }
+            }
+            // Propagate on the caller thread, in expert order.
+            for (std::size_t k = 0; k < routed; ++k) {
+                if (failures[k]) std::rethrow_exception(failures[k]);
+            }
+        }
+
+        if (down_hip) {
+            std::array<float, model_width> result;
+            for (std::size_t k = 0; k < routed; ++k) {
+                project(expert_down_, routing.chosen[k], gated[k], result, experts_);
+                add_scaled(mixed, result, routing.weights[k]);
+            }
+        } else {
+            std::array<std::array<float, model_width>, routed> expert_out;
+            std::array<std::exception_ptr, routed> failures{};
+            #pragma omp parallel for num_threads(threads) schedule(static)
+            for (std::size_t k = 0; k < routed; ++k) {
+                try {
+                    project(expert_down_, routing.chosen[k], gated[k], expert_out[k], nullptr);
+                } catch (...) {
+                    failures[k] = std::current_exception();
+                }
+            }
+            // Keep the original accumulation order and propagate errors on the caller thread.
+            for (std::size_t k = 0; k < routed; ++k) {
+                if (failures[k]) std::rethrow_exception(failures[k]);
+                add_scaled(mixed, expert_out[k], routing.weights[k]);
+            }
         }
     } else
 #endif
