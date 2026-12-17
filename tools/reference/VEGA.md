@@ -367,6 +367,73 @@ The pinned replay source and logs are `pinned.cpp` and
 `pinned-{ROCm0,Vulkan0}.{tsv,log}` in `build/profile-text.BCbsmVQa/`.
 The original Strata service was verified after the window.
 
+### Text profile after CPU expert parallelism
+
+The `84588b7` HIP build was replayed with six CPU threads on the same
+185/32-token workload. The standalone probe relinks the Release objects
+with GNU ld `--wrap`; it times the complete MoE layer so parallel calls
+are counted once in wall time. The prompt and decode input IDs and the
+generated text matched the earlier trace byte for byte.
+
+| Work on the standalone HIP path | Prefill | Decode |
+|---|---:|---:|
+| CPU matvecs outside MoE and the output head | 13.445 s (50.7%) | 2.133 s (43.7%) |
+| MoE, including routing, shared experts and HIP | 9.963 s | 1.415 s |
+| HIP expert calls (included in the MoE row) | 1.121 s | 0.195 s |
+| Q6_K output head | 0.385 s | 0.594 s |
+| On-demand n-gram gather | 0.245 s | 0.120 s |
+| Whole step time | 26.525 s | 4.881 s |
+
+Two warm replays measured all 17,360 HIP projections. The first saw
+314 ms for 28.4 MB of host-to-device activations, 22 ms to enqueue the
+kernels, and 967 ms to wait and copy 78.2 MB back. On the second replay,
+HIP events measured 870 ms of kernel time, and the full wall time rose
+from 26.93 to 27.24 s with instrumentation. Time blocked in the
+device-to-host call includes waiting for the kernel, so it cannot be
+attributed entirely to PCIe. The event run isn't a throughput baseline.
+
+The selected expert IDs also bound how much input reuse is possible.
+Grouping 4, 8 and 32 prompt positions by layer and expert would touch
+34.1%, 48.0% and 73.0% fewer distinct CPU expert bytes than touching
+each selected expert once per token. This is a calculation from the
+routing trace, not a measured bandwidth or throughput gain.
+
+On Debian, `build/profile-text.yoGJ8tJq/` holds `routed-profile.cpp`,
+`hip-copies.cpp`, and `hip.tsv`. The instrumented commands were run
+with `OMP_NUM_THREADS=6`, `GGML_DISABLE_VULKAN=1` and `--hip --tokens 33`.
+The copy probe adds `--wrap=hipMemcpy` and wraps the kernel launch;
+its event replay sets `GFX900_PROFILE_GPU_EVENTS=1`. Copy timings and
+the verified Strata restoration are in `build/openai.h4kIFOiT/`.
+
+### Standalone OpenAI-compatible text endpoint
+
+The CPU and HIP Release builds passed the OpenAI Python SDK 3.72.0
+tests on Debian: discovery, invalid inputs (including images and the
+131,072-token context cap), JSON usage, exact CLI text, concurrent
+independent requests, SSE `[DONE]`, and cancellation in prefill and
+decode. After disconnect, the worker answered `/v1/models` within
+41–158 ms on HIP and 70–129 ms on CPU. The HIP server reported
+1,027,604,480 bytes of resident expert weights before listening.
+Neither build linked `libllama` or `libmtmd`.
+
+Two requests after server startup replayed the 185-token prompt and
+generated 33 tokens with identical text. Server timers count the first
+argmax toward prefill and 32 further steps toward decode:
+
+| HIP server run | Prefill (tok/s) | Decode (tok/s) | First text (s) |
+|---|---:|---:|---:|
+| 1 | 7.816 | 6.532 | 23.674 |
+| 2 | 8.415 | 6.945 | 21.990 |
+
+CPU and HIP 32-ID head traces and the HIP Q8_0 and BF16 mixed traces
+matched the earlier verification logs byte for byte. The CLI's Q8_0
+OCR regression also matched, with 1.694 s for image encoding and
+separate text times of 16.036 s prefill and 2.403 s decode.
+
+Logs and SDK test commands: `build/openai.h4kIFOiT/` on Debian
+(`openai-128k-{cpu,hip}/` and `run-openai-{check,regression}.sh`).
+The original Strata service was verified after the window.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against
