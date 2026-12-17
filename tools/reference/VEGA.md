@@ -302,4 +302,48 @@ Raw logs on Debian: `build/hip-engine.StqGqzMY/` contains
 `{Q8_0,BF16}/` OCR outputs and timings, `ocr.tsv`, and `restored.log`.
 The original Strata ISTA 128K runtime was verified after the runs.
 
+## Standalone Q8_0 vision projections
+
+`hip_q8_vision.cpp` compares native Q8_0 weights and activations against
+the pinned CPU `ggml_mul_mat` graph with one thread. The checker quantizes
+the input on CPU, checks the CPU graph against an explicit AVX2 reduction,
+then compares the Vega output bit for bit. Build and run from the project
+root with the variables defined above, pausing Strata for the run:
+
+```sh
+"$sdk/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror \
+    --offload-arch=gfx900 --rocm-path="$sdk" -x hip \
+    -isystem "$llama/ggml/src" -c src/hip_q8_vision.hip -o hip_q8_vision.o
+c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -D__HIP_PLATFORM_AMD__ \
+    -Isrc -isystem "$llama/ggml/include" -isystem "$llama/ggml/src" -isystem "$sdk/include" \
+    tools/reference/hip_q8_vision.cpp src/gguf.cpp hip_q8_vision.o \
+    -L"$llama/build/bin" -L"$sdk/lib" -Wl,-rpath,"$llama/build/bin" \
+    -Wl,-rpath,"$sdk/lib" -Wl,-rpath-link,"$sdk/lib" \
+    -lggml-cpu -lggml-base -lamdhip64 -o hip-q8-vision
+GGML_DISABLE_VULKAN=1 LD_LIBRARY_PATH="$sdk/lib:$llama/build/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    ./hip-q8-vision "$projector"
+```
+
+All **4,456,992** outputs match bit for bit (max and RMS both zero).
+The check uses five real matrices with batches of 1, 7, 32 and 56,
+plus 280 patches for the tower matrices and 70 merged rows for the
+projector. A 37-row slice tests the partial wavefront.
+
+| Weight tensor | Batch | CPU graph (ms) | Resident Vega (ms) |
+|---|---:|---:|---:|
+| `v.blk.0.attn_qkv.weight` | 280 | 21.411 | 5.972 |
+| `v.blk.0.attn_out.weight` | 280 | 7.068 | 3.375 |
+| `v.blk.0.ffn_up.weight` | 280 | 27.662 | 6.637 |
+| `mm.0.weight` | 70 | 28.103 | 12.712 |
+| `mm.2.weight` | 70 | 12.966 | 5.806 |
+
+CPU timings average five warm graph runs and include the activation
+quantization. Vega timings average 20 warm launches with a final
+synchronization; they exclude quantization and copies. The small
+37-row slice is slower on Vega (318 µs versus 40 µs). These isolated
+results are separate from the full vision phase above.
+
+Raw logs: `build/hip-q8-vision.G5agZsZa/{parity.tsv,restored.log}` on
+Debian. The original Strata ISTA 128K runtime was verified afterward.
+
 [mmvq]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/ggml/src/ggml-cuda/mmvq.cu
