@@ -38,6 +38,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Tokenizer Qwen4 | 4 570 identifiants exacts contre le tokenizer `llama.cpp` épinglé, avec aller-retour octet par octet pour le texte littéral. |
 | OCR Q8_0 et BF16 | Les deux projecteurs transcrivent exactement les 108 caractères de trois images synthétiques ; le contrôle Q8_0 sous ASan/UBSan reproduit la sortie Release. |
 | Experts IQ3_XXS sur Vega | `--hip` charge 980 Mio en VRAM. Le noyau reproduit bit à bit les 37 012 valeurs de référence ; les IDs gloutons et l’OCR concordent avec le moteur CPU. Voir [les mesures HIP, Vulkan et Strata](../tools/reference/VEGA.md). |
+| Vision Q8_0 sur Vega | Les 27 blocs et la projection concordent avec `mtmd` sans erreur mesurable. La phase image complète est [1,54× plus rapide](../tools/reference/VEGA.md#standalone-vision-with-hip-projections) en médiane sur les trois images OCR ; 0 erreur sur 108 caractères, comme le BF16 sur CPU. |
 
 ## Contrôles pour `blk.3`
 

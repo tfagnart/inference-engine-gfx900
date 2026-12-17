@@ -44,8 +44,9 @@ Le moteur prend un seul prompt et, en option, une image PNG ou JPEG. Il écrit
 le texte en sortie standard et les temps de vision, de préremplissage et de
 décodage sur la sortie d’erreur.
 
-Pour activer les experts IQ3_XXS sur la Vega, utiliser ggml CPU compilé
-avec AVX2/FMA et un SDK ROCm compatible `gfx900`, puis passer `--hip` :
+Pour activer les projections IQ3_XXS et Q8_0 sur la Vega, utiliser ggml
+CPU compilé avec AVX2/FMA et un SDK ROCm compatible `gfx900`, puis passer
+`--hip` :
 
 ```sh
 cmake -S . -B build-hip -DCMAKE_BUILD_TYPE=Release \
@@ -56,9 +57,11 @@ LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 ```
 
 `$sdk` désigne la racine du [SDK ROCm utilisé sur Debian](tools/reference/VEGA.md#vision).
-Avec `--hip`, les dix tenseurs d’experts routés `IQ3_XXS` (980 Mio) sont
-chargés en VRAM une fois. Le reste du modèle, dont la vision, s’exécute
-sur CPU. Sans `--hip`, le moteur utilise le chemin CPU.
+Avec `--hip --image document.png`, 83 poids vision `Q8_0` (312 Mio) sont
+chargés en VRAM puis libérés avant de charger les dix tenseurs d’experts
+routés `IQ3_XXS` (980 Mio). Le projecteur BF16 reste entièrement sur CPU,
+ainsi que la préparation de l’image, l’attention et les projections
+vision non Q8_0. Sans `--hip`, tout le moteur s’exécute sur CPU.
 
 Voir [les jalons et la méthode de validation](docs/development.md),
 [l’architecture et les sources](docs/architecture.md) et

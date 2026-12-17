@@ -233,9 +233,10 @@ bool rejects(Operation operation) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const std::string_view mode = argc == 3 ? argv[2] : "";
-    if (argc != 2 && mode != "--block" && mode != "--tower") {
-        std::cerr << "Usage: " << argv[0] << " MMPROJ.gguf [--block|--tower]\n";
+    const bool use_hip = argc == 4 && std::string_view(argv[3]) == "--hip";
+    const std::string_view mode = argc == 3 || use_hip ? argv[2] : "";
+    if (argc != 2 && !(argc == 3 && mode == "--block") && mode != "--tower") {
+        std::cerr << "Usage: " << argv[0] << " MMPROJ.gguf [--block|--tower [--hip]]\n";
         return EXIT_FAILURE;
     }
     try {
@@ -247,7 +248,7 @@ int main(int argc, char** argv) {
         if (mode == "--block") {
             block.emplace(weights, 0);
         } else if (mode == "--tower") {
-            encoder.emplace(weights);
+            encoder.emplace(weights, use_hip);
         }
         auto* cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (!cpu) {

@@ -201,10 +201,10 @@ Raw log: `build/hip-engine.StqGqzMY/parity.tsv`.
 
 ## Standalone decoder with HIP experts
 
-Build both variants from the same source on Debian. `--hip` uploads the
-routed IQ3_XXS tensors before prefill. The CPU still runs all other
-projections, including vision. Use the same binaries and oracle inputs for
-the CPU and HIP checks, with Strata paused as above.
+These results were measured at `a07a368`, when `--hip` accelerated the
+routed IQ3_XXS projections and vision ran on CPU. Build both variants
+from that revision on Debian to reproduce the measurements. Use the
+same oracle inputs for the CPU and HIP checks, with Strata paused as above.
 
 ```bash
 scratch=$(mktemp -d "$project/build/hip-engine.XXXXXXXX")
@@ -345,5 +345,75 @@ results are separate from the full vision phase above.
 
 Raw logs: `build/hip-q8-vision.G5agZsZa/{parity.tsv,restored.log}` on
 Debian. The original Strata ISTA 128K runtime was verified afterward.
+
+## Standalone vision with HIP projections
+
+The CLI's `--hip` option also offloads the Q8_0 QKV, attention output,
+and FFN up projections in each block, plus `mm.0` and `mm.2`. The
+83 vision tensors occupy 327,111,552 bytes (312 MiB) and are released
+before the routed text weights are uploaded. BF16 vision runs on CPU.
+
+Build both variants from the current revision, then build the tower
+verifier against each version of `libgfx900-vision.a`. This verifier
+uses the one-thread pinned `mtmd` CPU graph as its oracle:
+
+```bash
+for mode in cpu hip; do
+    flags=()
+    if [[ $mode == hip ]]; then
+        flags=(-L"$sdk/lib" -Wl,-rpath,"$sdk/lib" -Wl,-rpath-link,"$sdk/lib" -lamdhip64)
+    fi
+    bin="$scratch/$mode"
+    c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+        -I"$project/src" -isystem "$llama/include" -isystem "$llama/ggml/include" \
+        -isystem "$llama/tools/mtmd" -isystem "$llama/common" -isystem "$llama/src" \
+        "$project/tools/reference/vision_patch.cpp" \
+        "$bin/libgfx900-vision.a" "$bin/libgfx900-gguf.a" \
+        -L"$llama/build/bin" -Wl,-rpath,"$llama/build/bin" -lmtmd -lggml -lggml-cpu -lggml-base \
+        "${flags[@]}" -o "$bin/gfx900-check-vision-patch"
+done
+export GGML_DISABLE_VULKAN=1
+export LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+bf16="$project/models/mmproj-Qwen4-35B-A3B-BF16.gguf"
+for weight in "$projector" "$bf16"; do
+    "$scratch/cpu/gfx900-check-vision-patch" "$weight" --tower
+    "$scratch/hip/gfx900-check-vision-patch" "$weight" --tower --hip
+done
+```
+
+Use the [same three OCR fixtures and prompt](README.md#standalone-cli-and-ocr)
+with both Q8_0 binaries, adding `--hip` to the HIP run. Run the HIP binary
+with the BF16 projector as a CPU vision reference. Compare the output
+files and score with `ocr_score.py`. At this CLI entry point `image_ms`
+includes projector load, image preparation, the tower, projection and
+any input or output transfers. `prefill_ms` and `decode_ms` remain
+separate text timings.
+
+On the three tower cases, the last block and post-normalization
+(336,384 values each) and final projected rows (149,504 values) all
+have zero max and RMS error with either projector. The mixed and text
+verifiers produce identical logs to the expert-only run above.
+A separate check injected a non-finite value into a HIP projection:
+the graph aborted, reported the error, and returned exact zeros on a
+valid follow-up graph using the same backend.
+
+| Fixture | Image rows | Q8_0 CPU (ms) | Q8_0 HIP (ms) | BF16 CPU (ms) |
+|---|---:|---:|---:|---:|
+| `reference.png` | 70 | 2626.5 | 1702.8 | 3358.7 |
+| `receipt.png` | 70 | 2617.2 | 1703.4 | 3364.2 |
+| `light-print.png` | 60 | 2202.6 | 1436.8 | 2849.0 |
+
+These are one CPU/HIP pair per fixture, with the order reversed for
+`receipt.png`. Median speedup across the three Q8_0 pairs is **1.54×**
+(35% lower image latency). The BF16 timings come from the same
+`--hip` CLI with only the text experts on Vega. All nine OCR outputs
+match the original CPU transcriptions byte for byte: zero edits
+over 108 expected characters for each configuration.
+
+Raw logs: `build/hip-engine.vvjOL7EB/` on Debian contains the tower,
+mixed, head and linkage checks, `vision-abort.{cpp,log}`,
+`{CPU-Q8_0,Q8_0,BF16}/` output and timing files, `ocr.tsv`, and
+`restored.log`. The original Strata ISTA 128K runtime was verified
+after the runs.
 
 [mmvq]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/ggml/src/ggml-cuda/mmvq.cu

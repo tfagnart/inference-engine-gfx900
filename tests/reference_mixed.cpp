@@ -93,7 +93,7 @@ void check_ple(const gfx900::GgufFile& weights, const gfx900::GgufFile& shard, c
     std::cout << cells * gfx900::NgramRows{}.size() << " exact PLE row IDs\n";
 }
 
-std::vector<float> project(const gfx900::GgufFile& weights, const Reference& ref) {
+std::vector<float> project(const gfx900::GgufFile& weights, const Reference& ref, bool use_hip) {
     std::vector<std::uint8_t> rgb(width * height * 3);
     for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = (i * 37 + i / 7) % 256;
     const gfx900::VisionPreprocessor processor(weights);
@@ -104,7 +104,9 @@ std::vector<float> project(const gfx900::GgufFile& weights, const Reference& ref
     const gfx900::VisionPatch patches(weights);
     auto positioned = patches.project(image);
     patches.add_positions(positioned, nx * 2, ny * 2);
-    const gfx900::VisionEncoder encoder(weights);
+    // With --hip the Q8_0 projections must stay bit-exact; a BF16 projector
+    // keeps every projection on CPU.
+    const gfx900::VisionEncoder encoder(weights, use_hip);
     auto projected = encoder.project(encoder.encode(positioned, nx * 2, ny * 2));
     if (projected != ref.projected.values) throw std::runtime_error("projected RGB rows differ from the oracle");
     std::cout << projected.size() << " exact projected RGB values\n";
@@ -183,7 +185,7 @@ int main(int argc, char** argv) try {
     auto ref = load(argv[4]);
     const gfx900::GgufFile weights(argv[1]), shard(argv[2]), projector(argv[3]);
     check_ple(weights, shard, ref);
-    const auto projected = project(projector, ref);
+    const auto projected = project(projector, ref, use_hip);
     const bool trunk = check_trunk(weights, shard, ref, projected);
     auto hip = use_hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
     const bool logits = check_logits(weights, shard, ref, projected, hip.get());

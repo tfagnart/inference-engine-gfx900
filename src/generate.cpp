@@ -63,8 +63,9 @@ constexpr std::string_view usage =
     "  --image FILE      optional PNG/JPEG image placed before the prompt\n"
     "  --projector FILE  vision projector GGUF (default: DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf)\n"
     "  --tokens N        generation limit, 1..131072 (default: 128)\n"
-    "  --hip             run the IQ3_XXS expert projections on the gfx900 GPU (build with\n"
-    "                    -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
+    "  --hip             run the IQ3_XXS expert projections and the Q8_0 vision projections\n"
+    "                    on the gfx900 GPU (build with -DGFX900_ROCM_SDK; CPU-only builds\n"
+    "                    reject the flag)\n"
     "  -- PROMPT         one prompt; a lone prompt not starting with '-' may skip '--'\n";
 
 struct UsageError : std::runtime_error {
@@ -145,11 +146,17 @@ struct VisionResult {
     std::size_t nx = 0;
     std::size_t ny = 0;
     std::size_t image_rows = 0;
+    std::size_t hip_bytes = 0;   // resident Q8_0 vision weight bytes with --hip
+    std::size_t hip_tensors = 0; // resident Q8_0 vision weight count with --hip
     double image_ms = 0;
 };
 
-// Decodes the image and runs the full vision path; image_ms covers load plus vision.
-VisionResult run_vision(const std::filesystem::path& projector_path, const std::filesystem::path& image_path) {
+// Decodes the image and runs the full vision path; image_ms covers load plus
+// vision including every GPU transfer. With hip, the Q8_0 projections run on
+// the gfx900 GPU and the backend frees its VRAM when this function returns,
+// before the text weights are uploaded.
+VisionResult run_vision(const std::filesystem::path& projector_path, const std::filesystem::path& image_path,
+                        bool hip) {
     const auto started = std::chrono::steady_clock::now();
     const GgufFile projector(projector_path);
     int width = 0, height = 0;
@@ -166,12 +173,14 @@ VisionResult run_vision(const std::filesystem::path& projector_path, const std::
     const VisionPatch patcher(projector);
     auto positioned = patcher.project(image);
     patcher.add_positions(positioned, nx * 2, ny * 2);
-    const VisionEncoder encoder(projector);
+    const VisionEncoder encoder(projector, hip);
     VisionResult result;
     result.rows = encoder.project(encoder.encode(positioned, nx * 2, ny * 2));
     result.nx = nx;
     result.ny = ny;
     result.image_rows = nx * ny;
+    result.hip_bytes = encoder.hip_resident_bytes();
+    result.hip_tensors = encoder.hip_resident_tensors();
     result.image_ms = milliseconds(started, std::chrono::steady_clock::now());
     return result;
 }
@@ -188,7 +197,7 @@ void generate(const Options& options) {
 
     const VisionResult vision = options.image_path
                                     ? run_vision(options.projector_path.value_or(options.models_dir / vision_name),
-                                                *options.image_path)
+                                                *options.image_path, options.hip)
                                     : VisionResult{};
 
     // Fixed single-turn profile from the GGUF's embedded Jinja template. Literal
@@ -233,6 +242,10 @@ void generate(const Options& options) {
     if (hip) {
         std::cerr << "hip_resident_bytes=" << hip->resident_bytes()
                   << " hip_resident_tensors=" << hip->resident_tensors() << '\n';
+    }
+    if (vision.hip_tensors) {
+        std::cerr << "hip_vision_bytes=" << vision.hip_bytes
+                  << " hip_vision_tensors=" << vision.hip_tensors << '\n';
     }
     std::vector<float> logits(model.vocab_size());
 

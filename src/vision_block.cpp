@@ -1,5 +1,7 @@
 #include "vision_block.hpp"
 
+#include "hip_vision.hpp"
+
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -104,6 +106,10 @@ void trace_floats(std::vector<float>& out, const ggml_tensor* tensor, std::size_
 
 struct VisionBlock::Impl {
     Context metadata{nullptr, ggml_free};
+    HipVision* hip = nullptr; // null keeps every projection on the CPU graph
+    const GgufTensor* qkv_source = nullptr;
+    const GgufTensor* out_source = nullptr;
+    const GgufTensor* up_source = nullptr;
     ggml_tensor* ln1_weight = nullptr;
     ggml_tensor* ln1_bias = nullptr;
     ggml_tensor* ln2_weight = nullptr;
@@ -118,7 +124,9 @@ struct VisionBlock::Impl {
     ggml_tensor* down_bias = nullptr;
 };
 
-VisionBlock::VisionBlock(const GgufFile& gguf, std::size_t layer) : impl_(std::make_unique<Impl>()) {
+VisionBlock::VisionBlock(const GgufFile& gguf, std::size_t layer, HipVision* hip)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->hip = hip;
     if (gguf.metadata_string("general.architecture") != "clip" ||
         gguf.metadata_string("clip.projector_type") != "qwen3vl_merger" ||
         gguf.metadata_unsigned("clip.vision.patch_size") != patch_size ||
@@ -166,6 +174,16 @@ VisionBlock::VisionBlock(const GgufFile& gguf, std::size_t layer) : impl_(std::m
     impl_->up_bias = borrow(ctx, require_weight(gguf, prefix + "ffn_up.bias", {ffn_width}, {GGML_TYPE_F32}));
     impl_->down_weight = borrow(ctx, down_weight);
     impl_->down_bias = borrow(ctx, require_weight(gguf, prefix + "ffn_down.bias", {embedding_width}, {GGML_TYPE_F32}));
+    impl_->qkv_source = &qkv_weight;
+    impl_->out_source = &out_weight;
+    impl_->up_source = &up_weight;
+    if (hip) {
+        // Only Q8_0 projections are uploaded once; BF16 weights and the F16 down
+        // projection stay on the CPU graph without any vision VRAM allocation.
+        for (const auto* source : {impl_->qkv_source, impl_->out_source, impl_->up_source}) {
+            if (HipVision::supports(*source)) hip->register_weights(*source);
+        }
+    }
 }
 
 VisionBlock::~VisionBlock() = default;
@@ -208,6 +226,16 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
     const Context ctx(ggml_init({arena_slack, nullptr, true}), ggml_free);
     auto* graph = ggml_new_graph(ctx.get());
 
+    // Q8_0 weights go through the validated HIP kernel when a backend is given;
+    // every other weight type (and a BF16 projector) keeps the CPU
+    // ggml_mul_mat. The node states live until after ggml_graph_compute and
+    // feed the abort callback.
+    std::vector<std::unique_ptr<HipVisionNode>> nodes;
+    const auto projection = [&](ggml_tensor* weight, const GgufTensor& source, ggml_tensor* input) {
+        if (impl_->hip && HipVision::supports(source)) return impl_->hip->project(ctx.get(), source, input, nodes);
+        return ggml_mul_mat(ctx.get(), weight, input);
+    };
+
     auto* positions_tensor = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4 * patches);
     ggml_set_name(positions_tensor, "positions");
     ggml_set_input(positions_tensor);
@@ -225,7 +253,7 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
 
     // models/qwen3vl.cpp: fused qkv projection, then bias. The mul_mat result is
     // always F32, so the q/k/v views use F32 row sizes.
-    auto* qkv = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->qkv_weight, ln1), impl_->qkv_bias);
+    auto* qkv = ggml_add(ctx.get(), projection(impl_->qkv_weight, *impl_->qkv_source, ln1), impl_->qkv_bias);
     auto* q = ggml_view_3d(ctx.get(), qkv, head_width, head_count, patches,
                            ggml_row_size(GGML_TYPE_F32, head_width), qkv->nb[1], 0);
     auto* k = ggml_view_3d(ctx.get(), qkv, head_width, head_count, patches,
@@ -256,7 +284,7 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
     auto* kqv = ggml_mul_mat(ctx.get(), vp, kq);
     auto* attn_flat = ggml_cont_2d(ctx.get(), ggml_permute(ctx.get(), kqv, 0, 2, 1, 3),
                                    head_width * head_count, patches);
-    auto* attn_out = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->out_weight, attn_flat),
+    auto* attn_out = ggml_add(ctx.get(), projection(impl_->out_weight, *impl_->out_source, attn_flat),
                               impl_->out_bias);
     if (trace) {
         ggml_set_output(attn_out);
@@ -266,7 +294,7 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
     auto* ln2 = layer_norm(ctx.get(), residual, impl_->ln2_weight, impl_->ln2_bias);
 
     // mtmd-graph.cpp build_ffn() without gate: up projection, bias, GELU, down.
-    auto* up = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->up_weight, ln2), impl_->up_bias);
+    auto* up = ggml_add(ctx.get(), projection(impl_->up_weight, *impl_->up_source, ln2), impl_->up_bias);
     auto* ffn_out = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->down_weight,
                                                      ggml_gelu(ctx.get(), up)), impl_->down_bias);
     if (trace) {
@@ -283,7 +311,15 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
     auto plan = ggml_graph_plan(graph, 1, nullptr);
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
-    if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) {
+    if (!nodes.empty()) {
+        // A HIP failure inside a custom node is captured, not thrown through C;
+        // the abort callback stops the remaining nodes of this graph.
+        plan.abort_callback = &hip_vision_abort;
+        plan.abort_callback_data = &nodes;
+    }
+    const auto status = ggml_graph_compute(graph, &plan);
+    if (!nodes.empty()) impl_->hip->rethrow(nodes);
+    if (status != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("ggml vision block compute failed");
     }
 

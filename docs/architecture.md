@@ -137,7 +137,7 @@ Avec `--hip`, le moteur copie les dix tenseurs routés `IQ3_XXS` en VRAM
 au chargement, en conservant leur disposition GGUF par expert. Le CPU
 quantifie chaque activation en `Q8_K` comme la référence épinglée. Le
 noyau Vega reproduit les huit accumulateurs FMA et la réduction AVX2 du
-Ryzen. Le routeur, les autres formats et l’encodeur vision restent sur CPU.
+Ryzen. Le routeur et les autres projections du tronc texte restent sur CPU.
 
 ## Entrée image
 
@@ -165,6 +165,13 @@ Après les 27 blocs, une dernière LayerNorm agit sur chaque patch.
 La projection regroupe les quatre patches de chaque cellule 2×2
 en un vecteur de largeur 4 608 et applique `mm.0`, GELU, puis `mm.2`.
 Elle livre un vecteur de largeur 2 048 par cellule pour le tronc texte.
+
+Avec `--hip`, les projections QKV, sortie d’attention et montée FFN
+des 27 blocs, ainsi que `mm.0` et `mm.2`, utilisent la Vega lorsque leurs
+poids sont en Q8_0. Chaque nœud quantifie ses activations sur CPU en Q8_0,
+calcule sur les poids GGUF résidents, puis rend le résultat F32 au graphe
+CPU avant le biais. Les 312 Mio de poids sont libérés avant le chargement
+des experts texte. Le projecteur BF16 s’exécute sur CPU.
 
 Chaque vecteur remplace l’embedding de texte dans les quatre branches
 résiduelles. Les cellules image passent dans l’ordre des lignes, avec

@@ -29,7 +29,8 @@ if(GFX900_LLAMA_CPP)
     target_include_directories(gfx900-tokenizer PRIVATE "${GFX900_LLAMA_CPP}/src")
     target_link_libraries(gfx900-tokenizer PUBLIC gfx900-gguf)
 
-    target_sources(gfx900-vision PRIVATE src/vision_patch.cpp src/vision_block.cpp src/vision_encoder.cpp)
+    target_sources(gfx900-vision PRIVATE src/vision_patch.cpp src/vision_block.cpp src/vision_encoder.cpp
+        src/hip_vision.cpp)
     target_include_directories(gfx900-vision PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_link_libraries(gfx900-vision PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
@@ -63,6 +64,26 @@ if(GFX900_LLAMA_CPP)
         target_include_directories(gfx900-text SYSTEM PRIVATE "${GFX900_ROCM_SDK}/include")
         set_source_files_properties(src/hip_experts.cpp PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
         target_link_libraries(gfx900-text PRIVATE "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
+            "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
+
+        # Same validated kernel recipe for the Q8_0 vision projections; host g++
+        # compiles hip_vision.cpp against the SDK headers.
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_q8_vision.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -isystem "${GFX900_LLAMA_CPP}/ggml/src"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q8_vision.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_q8_vision.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q8_vision.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_q8_vision.hpp"
+                "${GFX900_LLAMA_CPP}/ggml/src/ggml-common.h"
+            VERBATIM)
+        target_sources(gfx900-vision PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_q8_vision.o")
+        target_compile_definitions(gfx900-vision PRIVATE GFX900_HIP)
+        target_include_directories(gfx900-vision SYSTEM PRIVATE "${GFX900_ROCM_SDK}/include")
+        set_source_files_properties(src/hip_vision.cpp PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
+        target_link_libraries(gfx900-vision PRIVATE "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
             "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
     endif()
 

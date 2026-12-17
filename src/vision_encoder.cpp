@@ -1,5 +1,6 @@
 #include "vision_encoder.hpp"
 
+#include "hip_vision.hpp"
 #include "vision_block.hpp"
 
 #include "ggml.h"
@@ -101,6 +102,7 @@ void trace_floats(std::vector<float>& out, const ggml_tensor* tensor, std::size_
 
 struct VisionEncoder::Impl {
     Context metadata{nullptr, ggml_free};
+    std::unique_ptr<HipVision> hip;                  // null without use_hip; owns the vision VRAM
     std::vector<std::unique_ptr<VisionBlock>> blocks; // ascending layers 0..26
     ggml_tensor* post_ln_weight = nullptr;
     ggml_tensor* post_ln_bias = nullptr;
@@ -108,9 +110,11 @@ struct VisionEncoder::Impl {
     ggml_tensor* mm0_bias = nullptr;
     ggml_tensor* mm2_weight = nullptr;
     ggml_tensor* mm2_bias = nullptr;
+    const GgufTensor* mm0_source = nullptr;
+    const GgufTensor* mm2_source = nullptr;
 };
 
-VisionEncoder::VisionEncoder(const GgufFile& gguf) : impl_(std::make_unique<Impl>()) {
+VisionEncoder::VisionEncoder(const GgufFile& gguf, bool use_hip) : impl_(std::make_unique<Impl>()) {
     // VisionBlock validates the tower metadata (architecture, projector type,
     // patch size, merge size, widths, block count, heads, layer-norm eps).
     if (gguf.metadata_unsigned("clip.vision.projection_dim") != text_width) {
@@ -138,13 +142,30 @@ VisionEncoder::VisionEncoder(const GgufFile& gguf) : impl_(std::make_unique<Impl
     impl_->mm2_weight = borrow(ctx, mm2_weight);
     impl_->mm2_bias = borrow(ctx, require_weight(gguf, "mm.2.bias", {text_width}, {GGML_TYPE_F32}));
 
+    if (use_hip) impl_->hip = std::make_unique<HipVision>();
+    if (impl_->hip) {
+        // Upload the Q8_0 merger weights once; a BF16 projector uploads nothing.
+        if (HipVision::supports(mm0_weight)) impl_->hip->register_weights(mm0_weight);
+        if (HipVision::supports(mm2_weight)) impl_->hip->register_weights(mm2_weight);
+    }
+    impl_->mm0_source = &mm0_weight;
+    impl_->mm2_source = &mm2_weight;
+
     impl_->blocks.reserve(block_count);
     for (std::size_t layer = 0; layer < block_count; ++layer) {
-        impl_->blocks.push_back(std::make_unique<VisionBlock>(gguf, layer));
+        impl_->blocks.push_back(std::make_unique<VisionBlock>(gguf, layer, impl_->hip.get()));
     }
 }
 
 VisionEncoder::~VisionEncoder() = default;
+
+std::size_t VisionEncoder::hip_resident_bytes() const noexcept {
+    return impl_->hip ? impl_->hip->resident_bytes() : 0;
+}
+
+std::size_t VisionEncoder::hip_resident_tensors() const noexcept {
+    return impl_->hip ? impl_->hip->resident_tensors() : 0;
+}
 
 std::vector<float> VisionEncoder::encode(std::span<const float> positioned, std::size_t patches_x,
                                          std::size_t patches_y) const {
@@ -187,10 +208,17 @@ std::vector<float> VisionEncoder::project(std::span<const float> encoded,
     auto* reshaped = ggml_reshape_2d(ctx.get(), normed, embedding_width * merge_square, groups);
 
     // mtmd-graph.cpp build_ffn() without gate: mm.0 + bias, GELU, mm.2 + bias.
-    auto* hidden = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->mm0_weight, reshaped),
+    // Q8_0 weights go through the validated HIP kernel when a backend is given;
+    // a BF16 projector keeps every projection on CPU.
+    std::vector<std::unique_ptr<HipVisionNode>> nodes;
+    const auto projection = [&](ggml_tensor* weight, const GgufTensor& source, ggml_tensor* input) {
+        if (impl_->hip && HipVision::supports(source)) return impl_->hip->project(ctx.get(), source, input, nodes);
+        return ggml_mul_mat(ctx.get(), weight, input);
+    };
+    auto* hidden = ggml_add(ctx.get(), projection(impl_->mm0_weight, *impl_->mm0_source, reshaped),
                             impl_->mm0_bias);
-    auto* projected = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), impl_->mm2_weight,
-                                                       ggml_gelu(ctx.get(), hidden)), impl_->mm2_bias);
+    auto* projected = ggml_add(ctx.get(), projection(impl_->mm2_weight, *impl_->mm2_source,
+                                                    ggml_gelu(ctx.get(), hidden)), impl_->mm2_bias);
     ggml_build_forward_expand(graph, projected);
 
     const Gallocr gallocr(ggml_gallocr_new(ggml_backend_cpu_buffer_type()), ggml_gallocr_free);
@@ -200,7 +228,15 @@ std::vector<float> VisionEncoder::project(std::span<const float> encoded,
     auto plan = ggml_graph_plan(graph, 1, nullptr);
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
-    if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) {
+    if (!nodes.empty()) {
+        // A HIP failure inside a custom node is captured, not thrown through C;
+        // the abort callback stops the remaining nodes of this graph.
+        plan.abort_callback = &hip_vision_abort;
+        plan.abort_callback_data = &nodes;
+    }
+    const auto status = ggml_graph_compute(graph, &plan);
+    if (!nodes.empty()) impl_->hip->rethrow(nodes);
+    if (status != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("ggml vision projection compute failed");
     }
 

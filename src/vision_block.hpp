@@ -10,6 +10,8 @@
 
 namespace gfx900 {
 
+class HipVision;
+
 // Intermediate activations of one Qwen3-VL vision block, patch-major and
 // contiguous. q_rope and k_rope hold patches_x * patches_y * 72 * 16 floats
 // ordered [patch, head, dim] (patch-major, head-major within a patch).
@@ -25,13 +27,15 @@ struct VisionBlockTrace {
 // CPU Qwen3-VL vision transformer block (v.blk.<layer>), mirroring the mtmd
 // still-image path with flash attention disabled: pre-LayerNorm, bidirectional
 // attention with 2D M-RoPE, GELU FFN, and both residual adds. Weight tensors
-// are borrowed from the mapped GGUF file.
+// are borrowed from the mapped GGUF file. When hip is given, its Q8_0 qkv,
+// attn_out and ffn_up projections run through that backend; BF16 and other
+// weight types stay on the CPU graph. The hip backend must outlive this object.
 class VisionBlock {
 public:
     // Validates the vision-tower metadata and the block tensors (types and
     // shapes); layer must be smaller than clip.vision.block_count. The GgufFile
     // must outlive this object. Throws std::invalid_argument.
-    VisionBlock(const GgufFile& gguf, std::size_t layer);
+    VisionBlock(const GgufFile& gguf, std::size_t layer, HipVision* hip = nullptr);
     ~VisionBlock();
 
     VisionBlock(const VisionBlock&) = delete;
