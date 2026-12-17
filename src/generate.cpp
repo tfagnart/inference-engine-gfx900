@@ -10,6 +10,7 @@
 #define STBI_MAX_DIMENSIONS 8192 // reject decoded images with larger edges
 #include <stb_image.h>
 
+#include "chat.hpp"
 #include "gguf.hpp"
 #include "hip_experts.hpp"
 #include "text_model.hpp"
@@ -18,8 +19,6 @@
 #include "vision_image.hpp"
 #include "vision_patch.hpp"
 
-#include <algorithm>
-#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -37,7 +36,9 @@
 
 namespace {
 
+using gfx900::ChatPrompt;
 using gfx900::GgufFile;
+using gfx900::GreedyGenerator;
 using gfx900::TextModel;
 using gfx900::Tokenizer;
 using gfx900::VisionEncoder;
@@ -51,10 +52,6 @@ constexpr std::string_view vision_name = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
 constexpr std::size_t default_tokens = 128;
 constexpr std::size_t max_tokens = 131072;
-
-// Pinned oracle end-of-generation controls: generation stops before emitting these.
-constexpr std::array<std::string_view, 5> eog_controls = {
-    "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"};
 
 constexpr std::string_view usage =
     "Usage: gfx900-generate [--models DIR] [--image FILE [--projector FILE]] [--tokens N] [--hip] -- PROMPT\n"
@@ -136,11 +133,6 @@ double milliseconds(std::chrono::steady_clock::time_point start, std::chrono::st
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
-// Greedy pick; max_element keeps the lowest id on ties.
-std::uint32_t greedy(std::span<const float> logits) {
-    return static_cast<std::uint32_t>(std::ranges::max_element(logits) - logits.begin());
-}
-
 struct VisionResult {
     std::vector<float> rows; // merged nx * ny rows of 2048 floats
     std::size_t nx = 0;
@@ -190,49 +182,20 @@ void generate(const Options& options) {
     const GgufFile weights(options.models_dir / weights_name);
     const GgufFile shard(options.models_dir / ngram_name);
     const Tokenizer tokenizer(weights);
-
-    std::array<std::uint32_t, eog_controls.size()> eog;
-    std::ranges::transform(eog_controls, eog.begin(),
-                           [&](std::string_view text) { return tokenizer.control(text); });
+    const auto eog = gfx900::eog_ids(tokenizer);
 
     const VisionResult vision = options.image_path
                                     ? run_vision(options.projector_path.value_or(options.models_dir / vision_name),
                                                 *options.image_path, options.hip)
                                     : VisionResult{};
 
-    // Fixed single-turn profile from the GGUF's embedded Jinja template. Literal
-    // chunks are encoded as-is; controls are pushed explicitly.
-    std::vector<std::uint32_t> before; // cells before the image rows
-    std::vector<std::uint32_t> after;  // cells after the image rows
-    before.push_back(tokenizer.control("<|im_start|>"));
-    const auto system = tokenizer.encode("system\nReasoning effort is set to off.");
-    before.insert(before.end(), system.begin(), system.end());
-    before.push_back(tokenizer.control("<|im_end|>"));
-    const auto newline = tokenizer.encode("\n");
-    before.insert(before.end(), newline.begin(), newline.end());
-    before.push_back(tokenizer.control("<|im_start|>"));
-    const auto user = tokenizer.encode("user\n");
-    before.insert(before.end(), user.begin(), user.end());
-    if (options.image_path) {
-        before.push_back(tokenizer.control("<|vision_start|>"));
-        after.push_back(tokenizer.control("<|vision_end|>"));
-    }
-    const auto prompt = tokenizer.encode(options.prompt);
-    after.insert(after.end(), prompt.begin(), prompt.end());
-    after.push_back(tokenizer.control("<|im_end|>"));
-    after.insert(after.end(), newline.begin(), newline.end());
-    after.push_back(tokenizer.control("<|im_start|>"));
-    const auto assistant = tokenizer.encode("assistant\n");
-    after.insert(after.end(), assistant.begin(), assistant.end());
-    after.push_back(tokenizer.control("<think>"));
-    after.push_back(tokenizer.control("</think>"));
-    const std::size_t text_tokens = before.size() + after.size();
+    const ChatPrompt prompt = gfx900::chat_prompt(tokenizer, options.prompt, options.image_path.has_value());
 
     const auto context = weights.metadata_unsigned("qwen4exp.context_length");
     if (!context) {
         throw std::runtime_error("weights lack qwen4exp.context_length");
     }
-    const std::uint64_t cells = text_tokens + vision.image_rows + options.tokens;
+    const std::uint64_t cells = prompt.text_tokens + vision.image_rows + options.tokens;
     if (cells > *context) {
         throw std::runtime_error("--tokens " + std::to_string(options.tokens) + " plus prompt and image rows exceed the " +
                                  std::to_string(*context) + " token context");
@@ -247,37 +210,24 @@ void generate(const Options& options) {
         std::cerr << "hip_vision_bytes=" << vision.hip_bytes
                   << " hip_vision_tensors=" << vision.hip_tensors << '\n';
     }
-    std::vector<float> logits(model.vocab_size());
-
-    // Prefill: every cell but the last skips the head projection; the last cell logs
-    // the full vocabulary and its greedy pick is the first emitted token.
-    const auto prefill_started = std::chrono::steady_clock::now();
-    for (const auto token : before) model.step(token);
-    if (options.image_path) model.step_image(vision.rows, vision.nx, vision.ny);
-    for (std::size_t i = 0; i + 1 < after.size(); ++i) model.step(after[i]);
-    model.step(after.back(), logits);
-    const double prefill_ms = milliseconds(prefill_started, std::chrono::steady_clock::now());
 
     // Greedy decode. The first token comes from prefill logits without an extra call;
     // the loop never runs a forward pass whose logits go unused.
-    std::uint32_t next = greedy(logits);
-    std::size_t decode_steps = 0;
+    GreedyGenerator generator(model, eog);
+    std::uint32_t next = generator.prefill(prompt, vision.rows, vision.nx, vision.ny);
     std::vector<std::uint32_t> generated;
-    const auto decode_started = std::chrono::steady_clock::now();
-    while (std::ranges::find(eog, next) == eog.end()) {
+    while (!generator.is_eog(next)) {
         generated.push_back(next);
         if (generated.size() == options.tokens) break;
-        model.step(next, logits);
-        ++decode_steps;
-        next = greedy(logits);
+        next = generator.next();
     }
-    const double decode_ms = milliseconds(decode_started, std::chrono::steady_clock::now());
 
     std::cout << tokenizer.decode(generated) << '\n';
     std::cerr << std::fixed << std::setprecision(1)
               << "image_ms=" << vision.image_ms << " image_rows=" << vision.image_rows
-              << " text_tokens=" << text_tokens << " prefill_ms=" << prefill_ms << " decode_ms=" << decode_ms
-              << " decode_steps=" << decode_steps << " generated_tokens=" << generated.size() << '\n';
+              << " text_tokens=" << prompt.text_tokens << " prefill_ms=" << generator.prefill_ms()
+              << " decode_ms=" << generator.decode_ms() << " decode_steps=" << generator.decode_steps()
+              << " generated_tokens=" << generated.size() << '\n';
 }
 
 } // namespace

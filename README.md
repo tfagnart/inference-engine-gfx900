@@ -63,6 +63,42 @@ routés `IQ3_XXS` (980 Mio). Le projecteur BF16 reste entièrement sur CPU,
 ainsi que la préparation de l’image, l’attention et les projections
 vision non Q8_0. Sans `--hip`, tout le moteur s’exécute sur CPU.
 
+Les experts routés qui restent sur CPU utilisent jusqu’à six threads si
+OpenMP est disponible. `OMP_NUM_THREADS=1` force leur exécution séquentielle.
+Sur le test texte à 185 tokens, cette parallélisation passe de 5,77 à
+8,36 tokens/s en préremplissage et de 5,06 à 6,93 tokens/s en décodage
+avec `--hip`, à sorties identiques. Voir les [mesures sur Debian](tools/reference/VEGA.md#six-cpu-threads-for-routed-experts).
+
+## API compatible OpenAI
+
+Construire et lancer le serveur texte sur Debian avec la même configuration
+CMake que le moteur :
+
+```sh
+cmake --build build-hip --target gfx900-server
+LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    ./build-hip/gfx900-server --hip --models models --port 8080
+```
+
+Le serveur écoute sur `127.0.0.1`. Il expose `GET /v1/models` et
+`POST /v1/chat/completions`, avec `stream: true` pour le streaming SSE.
+Les fichiers de poids restent mappés et les experts HIP restent en VRAM
+entre les appels. Chaque requête fournit un seul message `user` dont
+`content` est une chaîne. Les requêtes sont traitées une à la fois, sans
+historique. Le décodage est greedy (`temperature: 0`) ; `max_tokens` ou
+`max_completion_tokens` limite la réponse (128 par défaut, dans la limite
+du contexte de 131 072 tokens).
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"qwen4-35b-a3b-gsq-rco-iq3_xxs","messages":[{"role":"user","content":"Quelle est la capitale de la France ?"}],"max_tokens":32}'
+```
+
+Pour le SDK OpenAI, utiliser `base_url="http://127.0.0.1:8080/v1"` et
+`api_key="local"`. Les images restent disponibles via
+`gfx900-generate --image`.
+
 Voir [les jalons et la méthode de validation](docs/development.md),
 [l’architecture et les sources](docs/architecture.md) et
 [la référence CPU](tools/reference/README.md) pour reproduire les premiers

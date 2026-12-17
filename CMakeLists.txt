@@ -93,9 +93,23 @@ if(GFX900_LLAMA_CPP)
             "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
     endif()
 
+    # Generation shared by the CLI and the server: chat profile, end-of-generation
+    # controls and the greedy loop, so both keep the same token order and timings.
+    add_library(gfx900-chat STATIC src/chat.cpp)
+    target_link_libraries(gfx900-chat PUBLIC gfx900-text gfx900-tokenizer)
+
     add_executable(gfx900-generate src/generate.cpp)
     target_include_directories(gfx900-generate SYSTEM PRIVATE "${GFX900_LLAMA_CPP}/vendor/stb")
-    target_link_libraries(gfx900-generate PRIVATE gfx900-text gfx900-vision gfx900-tokenizer)
+    target_link_libraries(gfx900-generate PRIVATE gfx900-chat gfx900-vision)
+
+    # OpenAI-compatible text server; vendored cpp-httplib and nlohmann/json come
+    # from the pinned llama.cpp checkout. No libllama and no mtmd.
+    add_executable(gfx900-server src/server.cpp)
+    target_include_directories(gfx900-server PRIVATE
+        "${GFX900_LLAMA_CPP}/vendor/cpp-httplib"
+        "${GFX900_LLAMA_CPP}/vendor")
+    target_sources(gfx900-server PRIVATE "${GFX900_LLAMA_CPP}/vendor/cpp-httplib/httplib.cpp")
+    target_link_libraries(gfx900-server PRIVATE gfx900-chat)
 endif()
 
 include(CTest)
