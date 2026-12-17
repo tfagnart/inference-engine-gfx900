@@ -9,11 +9,13 @@
 namespace gfx900 {
 
 // One sparse-attention block for one contiguous text sequence. The (weights, budget) form is
-// the blk.3 shorthand. The GGUF must outlive it.
+// the blk.3 shorthand. The GGUF must outlive it; experts may be null (CPU) or outlive the
+// layer, as documented in HipExperts.
 class SparseLayer {
 public:
     explicit SparseLayer(const GgufFile& weights, std::size_t top_k_override = 0);
-    SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override);
+    SparseLayer(const GgufFile& weights, std::size_t layer, std::size_t top_k_override,
+                HipExperts* experts = nullptr);
 
     void step(ResidualStreams& residual, const RopePosition* rope_position = nullptr);
 

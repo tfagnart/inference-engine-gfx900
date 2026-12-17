@@ -11,6 +11,7 @@
 #include <stb_image.h>
 
 #include "gguf.hpp"
+#include "hip_experts.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
 #include "vision_encoder.hpp"
@@ -56,12 +57,14 @@ constexpr std::array<std::string_view, 5> eog_controls = {
     "<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"};
 
 constexpr std::string_view usage =
-    "Usage: gfx900-generate [--models DIR] [--image FILE [--projector FILE]] [--tokens N] -- PROMPT\n"
+    "Usage: gfx900-generate [--models DIR] [--image FILE [--projector FILE]] [--tokens N] [--hip] -- PROMPT\n"
     "\n"
     "  --models DIR      models directory (default: models)\n"
     "  --image FILE      optional PNG/JPEG image placed before the prompt\n"
     "  --projector FILE  vision projector GGUF (default: DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf)\n"
     "  --tokens N        generation limit, 1..131072 (default: 128)\n"
+    "  --hip             run the IQ3_XXS expert projections on the gfx900 GPU (build with\n"
+    "                    -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
     "  -- PROMPT         one prompt; a lone prompt not starting with '-' may skip '--'\n";
 
 struct UsageError : std::runtime_error {
@@ -73,6 +76,7 @@ struct Options {
     std::optional<std::filesystem::path> image_path;
     std::optional<std::filesystem::path> projector_path;
     std::size_t tokens = default_tokens;
+    bool hip = false;
     std::string prompt;
 };
 
@@ -109,6 +113,8 @@ Options parse(int argc, char** argv) {
                     throw UsageError("--tokens must be an integer in 1.." + std::to_string(max_tokens));
                 }
                 options.tokens = tokens;
+            } else if (arg == "--hip") {
+                options.hip = true;
             } else {
                 throw UsageError("unknown option " + std::string(arg));
             }
@@ -171,6 +177,7 @@ VisionResult run_vision(const std::filesystem::path& projector_path, const std::
 }
 
 void generate(const Options& options) {
+    auto hip = options.hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
     const GgufFile weights(options.models_dir / weights_name);
     const GgufFile shard(options.models_dir / ngram_name);
     const Tokenizer tokenizer(weights);
@@ -222,7 +229,11 @@ void generate(const Options& options) {
                                  std::to_string(*context) + " token context");
     }
 
-    TextModel model(weights, shard);
+    TextModel model(weights, shard, hip.get());
+    if (hip) {
+        std::cerr << "hip_resident_bytes=" << hip->resident_bytes()
+                  << " hip_resident_tensors=" << hip->resident_tensors() << '\n';
+    }
     std::vector<float> logits(model.vocab_size());
 
     // Prefill: every cell but the last skips the head projection; the last cell logs

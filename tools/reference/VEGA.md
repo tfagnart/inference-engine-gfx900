@@ -156,7 +156,9 @@ and `build/strata-vega.XmqDi0sD/` (Strata).
 ## Standalone HIP IQ3_XXS × Q8_K
 
 `hip_iq3_xxs.cpp` uses GGUF IQ3_XXS weights directly and uploads activations
-quantized to Q8_K by the pinned CPU library. Build from the project root
+quantized to Q8_K by the pinned CPU library. The checker now requires
+bitwise agreement with the Ryzen AVX2/FMA dot product, including for a
+37-row slice with three GGUF blocks per row. Build from the project root
 with the variables defined above, then pause Strata to run the check:
 
 ```sh
@@ -172,11 +174,16 @@ GGML_DISABLE_VULKAN=1 LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_P
     ./hip-iq3-xxs "$weights"
 ```
 
-All 36,864 output values passed `5e-6 + 2e-6 * abs(cpu)` on `gfx900`.
-For each tensor, the oracle used experts 0, 7 and 255 with a zero
-activation and three signed deterministic inputs. The error columns
-give the largest max and RMS across the three experts. Resident timings
-average queued launches with a final synchronization and exclude copies.
+The original GPU kernel followed ggml's generic block-sum order. All
+36,864 output values passed `5e-6 + 2e-6 * abs(cpu)` on `gfx900`, but
+the end-to-end text test exceeded the existing max logit bound (`1.25442`
+vs `0.95`) and diverged at greedy token 6 (`9338` vs `9564`). This is why
+the integrated kernel follows the pinned Ryzen AVX2/FMA order.
+
+The original isolated results below used experts 0, 7 and 255 with a zero
+activation and three signed deterministic inputs per tensor. The error
+columns give the largest max and RMS across the three experts. Resident
+timings average queued launches with a final synchronization and exclude copies.
 
 | Tensor | Width × rows | Max | RMS | Resident (µs) |
 |---|---:|---:|---:|---:|
@@ -184,6 +191,115 @@ average queued launches with a final synchronization and exclude copies.
 | `blk.13.ffn_gate_exps.weight` | 2048 × 512 | `4.77e-7` | `5.24e-8` | 35.32–35.34 |
 | `blk.13.ffn_up_exps.weight` | 2048 × 512 | `4.77e-7` | `5.87e-8` | 35.35–35.45 |
 
-Raw log: `build/hip-iq3-check.sy6RN1O3/parity.tsv`.
+Original raw logs: `build/hip-iq3-check.sy6RN1O3/parity.tsv` (isolated)
+and `build/hip-engine.0ROgdnfi/hip-head.log` (chained).
+
+With the AVX2/FMA order, all **37,012** values are bitwise identical to
+the pinned CPU, including the 37-row slice. Resident down projections
+take 14.21–14.40 µs, gate 36.20–36.24 µs and up 36.19–36.25 µs.
+Raw log: `build/hip-engine.StqGqzMY/parity.tsv`.
+
+## Standalone decoder with HIP experts
+
+Build both variants from the same source on Debian. `--hip` uploads the
+routed IQ3_XXS tensors before prefill. The CPU still runs all other
+projections, including vision. Use the same binaries and oracle inputs for
+the CPU and HIP checks, with Strata paused as above.
+
+```bash
+scratch=$(mktemp -d "$project/build/hip-engine.XXXXXXXX")
+export GGML_DISABLE_VULKAN=1
+export LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ngram="${weights%-00001-of-00002.gguf}-00002-of-00002.gguf"
+bf16="$project/models/mmproj-Qwen4-35B-A3B-BF16.gguf"
+head_ref="$project/build/trunk-check.VzRv6onA/head-serial.tsv"
+mixed_q8="$project/build/mixed-reference.BUEkANXw/native.tsv"
+mixed_bf16="$project/build/mixed-model-check.AKGaVZ7W/bf16.tsv"
+
+for mode in cpu hip; do
+    cmake_flags=()
+    run_flags=()
+    if [[ $mode == hip ]]; then
+        cmake_flags=(-DGFX900_ROCM_SDK="$sdk")
+        run_flags=(--hip)
+    fi
+    bin="$scratch/$mode"
+    cmake -S "$project" -B "$bin" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS=-Werror -DGFX900_LLAMA_CPP="$llama" "${cmake_flags[@]}"
+    cmake --build "$bin" --target gguf-test gfx900-generate gfx900-check-head gfx900-check-mixed
+    ctest --test-dir "$bin" --output-on-failure
+    "$bin/gfx900-check-head" "$weights" "$ngram" "$head_ref" "${run_flags[@]}"
+    "$bin/gfx900-check-mixed" "$weights" "$ngram" "$projector" "$mixed_q8" "${run_flags[@]}"
+    "$bin/gfx900-check-mixed" "$weights" "$ngram" "$bf16" "$mixed_bf16" "${run_flags[@]}"
+done
+```
+
+For OCR, run the [same three fixtures and same prompt](README.md#standalone-cli-and-ocr)
+with both projectors, adding `--hip` for the HIP run. Compare the output files
+with `cmp` and score both projectors with `ocr_score.py`.
+
+The CPU and HIP oracle checks emitted identical logs. The five-token
+text prompt has max/RMS logit error `0.782427 / 0.127865` versus the
+pinned series and reproduces all 32 greedy IDs. The mixed fixtures
+reproduce all 272 PLE IDs, all 16,384 vision values, and greedy ID `1061`
+for each projector. The mixed final-logit errors versus the batched
+oracle are `2.81387 / 0.534125` (Q8_0) and `2.91341 / 0.545428` (BF16).
+
+The CLI reports 10 tensors and 1,027,604,480 bytes (980 MiB) in VRAM.
+All six OCR output files match the earlier CPU run byte for byte.
+Both projectors transcribe all 108 characters without edits. The vision
+phase below runs on CPU and includes projector load, preprocessing, the
+tower and projection:
+
+| Fixture | Image rows | Q8_0 (ms) | BF16 (ms) |
+|---|---:|---:|---:|
+| `reference.png` | 70 | 2744.4 | 3368.8 |
+| `receipt.png` | 70 | 2684.2 | 3348.0 |
+| `light-print.png` | 60 | 2311.9 | 2932.4 |
+
+Measure text with the following literal prompt, alternating CPU-first and
+HIP-first pairs. Each trial is a fresh process. `prefill_ms` includes the
+first token's logits; `decode_ms` covers 32 subsequent steps when all 33
+tokens are emitted. These phase timings exclude model load and weight upload.
+
+```bash
+sentence='La carte graphique traite des vecteurs pendant que le processeur prépare les prochaines étapes. '
+printf -v prompt '%s' "$sentence" "$sentence" "$sentence" "$sentence" \
+    "$sentence" "$sentence" "$sentence" "$sentence" \
+    "Écris une nouvelle d'au moins deux cents mots à partir de cette situation."
+TIMEFORMAT='elapsed_s=%3R'
+for trial in 1 2 3; do
+    order=(cpu hip)
+    if [[ $trial == 2 ]]; then order=(hip cpu); fi
+    for mode in "${order[@]}"; do
+        run_flags=()
+        if [[ $mode == hip ]]; then run_flags=(--hip); fi
+        {
+            time "$scratch/$mode/gfx900-generate" "${run_flags[@]}" --models "$project/models" \
+                --tokens 33 -- "$prompt" >"$scratch/$mode-$trial.txt"
+        } 2>"$scratch/$mode-$trial.time"
+    done
+    cmp "$scratch/cpu-$trial.txt" "$scratch/hip-$trial.txt"
+done
+```
+
+All six text runs processed 185 prompt tokens and emitted 33 tokens
+(32 decode steps). CPU and HIP output matched byte for byte in all
+three pairs. Rates are tokens/s; the median is across the three trials.
+
+| Backend | Prefill 1 / 2 / 3 | Median prefill | Decode 1 / 2 / 3 | Median decode |
+|---|---:|---:|---:|---:|
+| Standalone CPU | 4.899 / 5.499 / 5.667 | 5.499 | 4.751 / 4.865 / 4.889 | 4.865 |
+| Standalone HIP experts | 5.758 / 5.627 / 5.676 | 5.676 | 5.072 / 4.793 / 5.075 | 5.072 |
+
+Offloading the ten tensors improved median prefill by 3.2% and median
+decode by 4.3%. The differences varied by pair, and HIP decode was
+slower in trial 2. These serial CLI rates use a different workload from
+the pinned HIP/Vulkan benchmarks and the Strata serving runs above.
+
+Raw logs on Debian: `build/hip-engine.StqGqzMY/` contains
+`{cpu,hip}-{1,2,3}.{time,txt}`, the head and mixed oracle logs,
+`{Q8_0,BF16}/` OCR outputs and timings, `ocr.tsv`, and `restored.log`.
+The original Strata ISTA 128K runtime was verified after the runs.
 
 [mmvq]: https://github.com/ggml-org/llama.cpp/blob/ad4b0a309/ggml/src/ggml-cuda/mmvq.cu

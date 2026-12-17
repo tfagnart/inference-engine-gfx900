@@ -37,7 +37,7 @@ nécessaires et garde son propre chemin d’exécution.
 | Insertion image | Depuis les pixels, vecteurs projetés et indices PLE exacts, résidu `blk.3` et logits comparés au prompt mixte de référence ; même premier ID glouton sur les deux projecteurs. |
 | Tokenizer Qwen4 | 4 570 identifiants exacts contre le tokenizer `llama.cpp` épinglé, avec aller-retour octet par octet pour le texte littéral. |
 | OCR Q8_0 et BF16 | Les deux projecteurs transcrivent exactement les 108 caractères de trois images synthétiques ; le contrôle Q8_0 sous ASan/UBSan reproduit la sortie Release. |
-| Exécution Vega | [Mesures HIP, Vulkan et Strata](../tools/reference/VEGA.md) relevées ; le noyau autonome IQ3_XXS × Q8_K passe le seuil isolé sur Vega avec une erreur maximale de `4,77e-7`. |
+| Experts IQ3_XXS sur Vega | `--hip` charge 980 Mio en VRAM. Le noyau reproduit bit à bit les 37 012 valeurs de référence ; les IDs gloutons et l’OCR concordent avec le moteur CPU. Voir [les mesures HIP, Vulkan et Strata](../tools/reference/VEGA.md). |
 
 ## Contrôles pour `blk.3`
 

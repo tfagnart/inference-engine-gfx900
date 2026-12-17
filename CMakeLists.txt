@@ -19,6 +19,7 @@ add_library(gfx900-vision STATIC src/vision_image.cpp)
 target_link_libraries(gfx900-vision PUBLIC gfx900-gguf)
 
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
+set(GFX900_ROCM_SDK "" CACHE PATH "ROCm SDK development root for the optional HIP expert path")
 if(GFX900_LLAMA_CPP)
     add_library(gfx900-tokenizer STATIC src/tokenizer.cpp
         "${GFX900_LLAMA_CPP}/src/unicode.cpp" "${GFX900_LLAMA_CPP}/src/unicode-data.cpp")
@@ -33,13 +34,37 @@ if(GFX900_LLAMA_CPP)
     target_link_libraries(gfx900-vision PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
 
+    # hip_experts.cpp compiles to a throwing stub without GFX900_HIP, so the class and
+    # its symbols exist in every build and --hip fails loudly on CPU-only binaries.
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
         src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp
-        src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp)
+        src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp src/hip_experts.cpp)
     target_include_directories(gfx900-text PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
+
+    if(GFX900_ROCM_SDK)
+        # Kernel object with the SDK clang++ and the flags validated in
+        # tools/reference/VEGA.md; host g++ compiles hip_experts.cpp against the SDK headers.
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_iq3_xxs.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -isystem "${GFX900_LLAMA_CPP}/ggml/src"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_iq3_xxs.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_iq3_xxs.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_iq3_xxs.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_iq3_xxs.hpp"
+                "${GFX900_LLAMA_CPP}/ggml/src/ggml-common.h"
+            VERBATIM)
+        target_sources(gfx900-text PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_iq3_xxs.o")
+        target_compile_definitions(gfx900-text PRIVATE GFX900_HIP)
+        target_include_directories(gfx900-text SYSTEM PRIVATE "${GFX900_ROCM_SDK}/include")
+        set_source_files_properties(src/hip_experts.cpp PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
+        target_link_libraries(gfx900-text PRIVATE "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
+            "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
+    endif()
 
     add_executable(gfx900-generate src/generate.cpp)
     target_include_directories(gfx900-generate SYSTEM PRIVATE "${GFX900_LLAMA_CPP}/vendor/stb")

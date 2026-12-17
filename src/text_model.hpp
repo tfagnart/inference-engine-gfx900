@@ -10,11 +10,15 @@
 
 namespace gfx900 {
 
+class HipExperts;
+
 // Full token-ID model: the 40-block trunk plus the output head over one contiguous
 // sequence. Both GGUFs must outlive it. No tokenizer, sampling or MTP.
+// hip may be null (CPU) or outlive the model, as documented in HipExperts; its IQ3_XXS
+// expert matrices are registered once here and projected on every step.
 class TextModel {
 public:
-    TextModel(const GgufFile& weights, const GgufFile& ngram_shard);
+    TextModel(const GgufFile& weights, const GgufFile& ngram_shard, HipExperts* hip = nullptr);
 
     // Advances one token. An empty logits span skips the projection; a nonempty
     // span must hold vocab_size values and receives the logits for that token.

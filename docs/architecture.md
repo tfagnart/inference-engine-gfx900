@@ -133,6 +133,12 @@ résidu capturé, les logits sont identiques bit à bit. Sur le prompt
 court, le modèle complet reproduit les 32 identifiants gloutons de
 la référence avec et sans repacking.
 
+Avec `--hip`, le moteur copie les dix tenseurs routés `IQ3_XXS` en VRAM
+au chargement, en conservant leur disposition GGUF par expert. Le CPU
+quantifie chaque activation en `Q8_K` comme la référence épinglée. Le
+noyau Vega reproduit les huit accumulateurs FMA et la réduction AVX2 du
+Ryzen. Le routeur, les autres formats et l’encodeur vision restent sur CPU.
+
 ## Entrée image
 
 Les deux projecteurs ont la même architecture `qwen3vl_merger` :

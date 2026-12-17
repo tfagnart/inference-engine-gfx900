@@ -50,7 +50,8 @@ void require_trunk_layout(const GgufFile& weights) {
 
 std::vector<std::variant<LinearLayer, SparseLayer>> build_layers(const GgufFile& weights,
                                                                  std::size_t top_k_override,
-                                                                 std::size_t layer_count) {
+                                                                 std::size_t layer_count,
+                                                                 HipExperts* experts) {
     if (layer_count < 3 || layer_count > 40) {
         throw std::runtime_error("unsupported Qwen4 layer count");
     }
@@ -59,9 +60,9 @@ std::vector<std::variant<LinearLayer, SparseLayer>> build_layers(const GgufFile&
     layers.reserve(layer_count);
     for (std::size_t i = 0; i < layer_count; ++i) {
         if (i % 4 == 3) {
-            layers.emplace_back(std::in_place_type<SparseLayer>, weights, i, top_k_override);
+            layers.emplace_back(std::in_place_type<SparseLayer>, weights, i, top_k_override, experts);
         } else {
-            layers.emplace_back(std::in_place_type<LinearLayer>, weights, i);
+            layers.emplace_back(std::in_place_type<LinearLayer>, weights, i, experts);
         }
     }
     return layers;
@@ -76,9 +77,10 @@ TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std
     : TextLayers(weights, ngram_shard, top_k_override, 4) {}
 
 TextLayers::TextLayers(const GgufFile& weights, const GgufFile& ngram_shard, std::size_t top_k_override,
-                       std::size_t layer_count)
-    : embedding_(weights), ngram_(weights, ngram_shard), layers_(build_layers(weights, top_k_override, layer_count)),
-      ple_(weights), image_token_id_(weights.metadata_unsigned("qwen4exp.ple.image_token_id").value_or(0)) {}
+                       std::size_t layer_count, HipExperts* experts)
+    : embedding_(weights), ngram_(weights, ngram_shard),
+      layers_(build_layers(weights, top_k_override, layer_count, experts)), ple_(weights),
+      image_token_id_(weights.metadata_unsigned("qwen4exp.ple.image_token_id").value_or(0)) {}
 
 ResidualStreams TextLayers::advance(std::span<const float, model_width> input, std::uint32_t token,
                                    const RopePosition* rope_position, ResidualStreams* layer1_out) {

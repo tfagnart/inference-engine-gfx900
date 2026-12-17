@@ -1,3 +1,4 @@
+#include "hip_experts.hpp"
 #include "logit_head.hpp"
 #include "reference_tensor.hpp"
 #include "reference_tsv.hpp"
@@ -112,8 +113,8 @@ bool check_isolated(const gfx900::GgufFile& weights, Reference& ref, std::array<
 }
 
 bool check_generation(const gfx900::GgufFile& weights, const gfx900::GgufFile& ngram,
-                      Reference& ref, std::array<float, vocab>& scores) {
-    gfx900::TextModel model(weights, ngram);
+                      Reference& ref, std::array<float, vocab>& scores, gfx900::HipExperts* hip) {
+    gfx900::TextModel model(weights, ngram, hip);
     std::array<float, 1> too_short;
     bool invalid_size = false;
     try {
@@ -156,8 +157,9 @@ bool check_generation(const gfx900::GgufFile& weights, const gfx900::GgufFile& n
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::cerr << "Usage: " << argv[0] << " FIRST_SHARD.gguf NGRAM_SHARD.gguf HEAD.tsv\n";
+    const bool use_hip = argc == 5 && std::string_view(argv[4]) == "--hip";
+    if (argc != 4 && !use_hip) {
+        std::cerr << "Usage: " << argv[0] << " FIRST_SHARD.gguf NGRAM_SHARD.gguf HEAD.tsv [--hip]\n";
         return EXIT_FAILURE;
     }
     try {
@@ -165,7 +167,8 @@ int main(int argc, char** argv) {
         const gfx900::GgufFile weights(argv[1]), ngram(argv[2]);
         auto scores = std::make_unique<std::array<float, vocab>>();
         const bool isolated = check_isolated(weights, ref, *scores);
-        const bool generated = check_generation(weights, ngram, ref, *scores);
+        auto hip = use_hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
+        const bool generated = check_generation(weights, ngram, ref, *scores, hip.get());
         return isolated && generated ? EXIT_SUCCESS : EXIT_FAILURE;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

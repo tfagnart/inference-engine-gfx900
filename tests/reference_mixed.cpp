@@ -1,3 +1,4 @@
+#include "hip_experts.hpp"
 #include "reference_tensor.hpp"
 #include "reference_tsv.hpp"
 #include "text_model.hpp"
@@ -130,8 +131,8 @@ bool check_trunk(const gfx900::GgufFile& weights, const gfx900::GgufFile& shard,
 }
 
 bool check_logits(const gfx900::GgufFile& weights, const gfx900::GgufFile& shard, Reference& ref,
-                  std::span<const float> projected) {
-    gfx900::TextModel model(weights, shard);
+                  std::span<const float> projected, gfx900::HipExperts* hip) {
+    gfx900::TextModel model(weights, shard, hip);
     auto scores = std::make_unique<std::array<float, vocab>>();
     for (std::size_t i = 0; i < prefix; ++i) model.step(*ref.tokens[i]);
     try {
@@ -174,8 +175,9 @@ bool check_logits(const gfx900::GgufFile& weights, const gfx900::GgufFile& shard
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 5) {
-        std::cerr << "usage: gfx900-check-mixed FIRST_SHARD.gguf NGRAM_SHARD.gguf PROJECTOR.gguf NATIVE.tsv\n";
+    const bool use_hip = argc == 6 && std::string_view(argv[5]) == "--hip";
+    if (argc != 5 && !use_hip) {
+        std::cerr << "usage: gfx900-check-mixed FIRST_SHARD.gguf NGRAM_SHARD.gguf PROJECTOR.gguf NATIVE.tsv [--hip]\n";
         return 2;
     }
     auto ref = load(argv[4]);
@@ -183,7 +185,8 @@ int main(int argc, char** argv) try {
     check_ple(weights, shard, ref);
     const auto projected = project(projector, ref);
     const bool trunk = check_trunk(weights, shard, ref, projected);
-    const bool logits = check_logits(weights, shard, ref, projected);
+    auto hip = use_hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
+    const bool logits = check_logits(weights, shard, ref, projected, hip.get());
     return trunk && logits ? 0 : 1;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

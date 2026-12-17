@@ -4,6 +4,10 @@
 #include "model_math.hpp"
 #include "model_tensor.hpp"
 
+#ifdef GFX900_HIP
+#include "hip_experts.hpp"
+#endif
+
 #include <algorithm>
 #include <numeric>
 
@@ -16,21 +20,34 @@ constexpr std::size_t expert_width = 512;
 constexpr std::array<std::uint32_t, 6> expert_gate_up_types{16, 17, 18, 21, 22, 29};
 constexpr std::array<std::uint32_t, 5> expert_down_types{16, 17, 18, 21, 22};
 
+// Registered IQ3_XXS projections may run on the GPU; every other format stays CPU.
+void project(const GgufTensor& weights, std::size_t id, std::span<const float> input,
+             std::span<float> output, [[maybe_unused]] HipExperts* experts) {
+#ifdef GFX900_HIP
+    if (experts != nullptr && HipExperts::supports(weights)) {
+        experts->matvec(weights, input, output, id);
+        return;
+    }
+#endif
+    cpu_matvec(weights, input, output, id);
+}
+
 void expert(const GgufTensor& gate, const GgufTensor& up, const GgufTensor& down, std::size_t id,
-            std::span<const float, model_width> input, std::span<float, model_width> output) {
+            std::span<const float, model_width> input, std::span<float, model_width> output,
+            HipExperts* experts) {
     std::array<float, expert_width> gated, lifted;
-    cpu_matvec(gate, input, gated, id);
-    cpu_matvec(up, input, lifted, id);
+    project(gate, id, input, gated, experts);
+    project(up, id, input, lifted, experts);
     cpu_silu(gated);
     for (std::size_t i = 0; i < expert_width; ++i) {
         gated[i] *= lifted[i];
     }
-    cpu_matvec(down, gated, output, id);
+    project(down, id, gated, output, experts);
 }
 
 } // namespace
 
-Moe::Moe(const GgufFile& weights, std::size_t layer)
+Moe::Moe(const GgufFile& weights, std::size_t layer, HipExperts* experts)
     : router_(require_tensor(weights, block_prefix(layer) + "ffn_gate_inp.weight", 0, {model_width, expert_count})),
       expert_gate_(require_tensor(weights, block_prefix(layer) + "ffn_gate_exps.weight", expert_gate_up_types,
                                   {model_width, expert_width, expert_count})),
@@ -43,13 +60,22 @@ Moe::Moe(const GgufFile& weights, std::size_t layer)
                                   {model_width, expert_width})),
       shared_up_(require_tensor(weights, block_prefix(layer) + "ffn_up_shexp.weight", 8, {model_width, expert_width})),
       shared_down_(require_tensor(weights, block_prefix(layer) + "ffn_down_shexp.weight", 8,
-                                  {expert_width, model_width})) {
+                                  {expert_width, model_width})),
+      experts_(experts) {
     const float scale = weights.metadata_float32("qwen4exp.expert_weights_scale").value_or(1.0f);
     // ggml treats expert_weights_scale 0 as 1, so accept both.
     if (weights.metadata_unsigned("qwen4exp.expert_used_count") != std::tuple_size_v<ExpertIds> ||
         (scale != 0.0f && scale != 1.0f)) {
         throw std::runtime_error("unsupported Qwen4 expert routing parameters");
     }
+#ifdef GFX900_HIP
+    // Load-time registration only; the step loop never copies weights.
+    if (experts_ != nullptr) {
+        for (const auto* tensor : {&expert_gate_, &expert_up_, &expert_down_}) {
+            if (HipExperts::supports(*tensor)) experts_->register_weights(*tensor);
+        }
+    }
+#endif
 }
 
 ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, model_width> output) const {
@@ -79,13 +105,14 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
     // input may alias output, so accumulate locally and copy once at the end.
     std::array<float, model_width> result, mixed{};
     for (const auto id : chosen) {
-        expert(expert_gate_, expert_up_, expert_down_, id, input, result);
+        expert(expert_gate_, expert_up_, expert_down_, id, input, result, experts_);
         const float weight = probabilities[id] / denominator;
         for (std::size_t j = 0; j < model_width; ++j) {
             mixed[j] += weight * result[j];
         }
     }
-    expert(shared_gate_, shared_up_, shared_down_, 0, input, result);
+    // The shared expert is not IQ3_XXS and never leaves the CPU.
+    expert(shared_gate_, shared_up_, shared_down_, 0, input, result, nullptr);
     std::array<float, 1> shared_gate;
     cpu_matvec(shared_router_, input, shared_gate);
     const float weight = sigmoid(shared_gate[0]);

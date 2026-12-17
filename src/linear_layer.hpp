@@ -6,9 +6,10 @@
 namespace gfx900 {
 
 // One instance per layer and contiguous sequence. The GGUF must outlive the layer.
+// experts may be null (CPU) or outlive the layer, as documented in HipExperts.
 class LinearLayer {
 public:
-    LinearLayer(const GgufFile& weights, std::size_t layer);
+    LinearLayer(const GgufFile& weights, std::size_t layer, HipExperts* experts = nullptr);
 
     void step(ResidualStreams& residual);
 

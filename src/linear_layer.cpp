@@ -4,10 +4,10 @@
 
 namespace gfx900 {
 
-LinearLayer::LinearLayer(const GgufFile& weights, std::size_t layer)
+LinearLayer::LinearLayer(const GgufFile& weights, std::size_t layer, HipExperts* experts)
     : attn_(weights, recurrent_block(layer) + "hc_attn"),
       ffn_(weights, recurrent_block(layer) + "hc_ffn"),
-      delta_(weights, layer), moe_(weights, layer) {}
+      delta_(weights, layer), moe_(weights, layer, experts) {}
 
 void LinearLayer::step(ResidualStreams& residual) {
     std::array<float, model_width> output;

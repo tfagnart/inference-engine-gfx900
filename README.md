@@ -44,6 +44,22 @@ Le moteur prend un seul prompt et, en option, une image PNG ou JPEG. Il écrit
 le texte en sortie standard et les temps de vision, de préremplissage et de
 décodage sur la sortie d’erreur.
 
+Pour activer les experts IQ3_XXS sur la Vega, utiliser ggml CPU compilé
+avec AVX2/FMA et un SDK ROCm compatible `gfx900`, puis passer `--hip` :
+
+```sh
+cmake -S . -B build-hip -DCMAKE_BUILD_TYPE=Release \
+    -DGFX900_LLAMA_CPP="$HOME/llama.cpp" -DGFX900_ROCM_SDK="$sdk"
+cmake --build build-hip --target gfx900-generate
+LD_LIBRARY_PATH="$sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    ./build-hip/gfx900-generate --hip -- 'Quelle est la capitale de la France ?'
+```
+
+`$sdk` désigne la racine du [SDK ROCm utilisé sur Debian](tools/reference/VEGA.md#vision).
+Avec `--hip`, les dix tenseurs d’experts routés `IQ3_XXS` (980 Mio) sont
+chargés en VRAM une fois. Le reste du modèle, dont la vision, s’exécute
+sur CPU. Sans `--hip`, le moteur utilise le chemin CPU.
+
 Voir [les jalons et la méthode de validation](docs/development.md),
 [l’architecture et les sources](docs/architecture.md) et
 [la référence CPU](tools/reference/README.md) pour reproduire les premiers
