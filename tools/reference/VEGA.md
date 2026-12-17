@@ -302,6 +302,71 @@ Raw logs on Debian: `build/hip-engine.StqGqzMY/` contains
 `{Q8_0,BF16}/` OCR outputs and timings, `ocr.tsv`, and `restored.log`.
 The original Strata ISTA 128K runtime was verified after the runs.
 
+### Text profile before CPU expert parallelism
+
+At `7b9445c`, one instrumented `--hip` run used the same 185 prompt
+tokens and 32 decode steps as above. Debian's unprivileged `perf` was
+unavailable (`perf_event_paranoid=3`). The probe relinks the existing
+Release objects with GNU ld `--wrap` and times calls to `cpu_matvec`,
+`HipExperts::matvec`, `Ngram::gather` and `TextModel::step` with
+`steady_clock`. The first step that produces logits belongs to prefill.
+
+| Work on the standalone HIP path | Prefill | Decode |
+|---|---:|---:|
+| Routed experts on CPU | 16.87 s (49%) | 2.91 s (43%) |
+| Other CPU matvecs, excluding routing, shared experts and head | 12.10 s (35%) | 2.11 s (31%) |
+| HIP expert calls, including transfers | 1.12 s (3.3%) | 0.19 s (2.8%) |
+| Q6_K output head | 0.03 s | 0.59 s |
+| On-demand n-gram gather | 0.16 s | 0.12 s |
+| Whole step time | 34.28 s | 6.82 s |
+
+`IQ3_S` accounts for 11.82 s of the CPU routed prefill time. Both
+instrumented builds produce identical input IDs and generated text.
+These are diagnostic timings from one run per backend; the CPU run
+followed HIP and its n-gram cache was warmer. Raw probe source, token
+IDs, timings and restoration log: `build/profile-text.BCbsmVQa/` on
+Debian.
+
+### Six CPU threads for routed experts
+
+OpenMP evaluates the eight routed experts concurrently in blocks whose
+expert projections all run on CPU, then combines their outputs in the
+original order. Blocks using GPU scratch remain serial. On both CPU and
+HIP builds, the old revision, `OMP_NUM_THREADS=1`, and
+`OMP_NUM_THREADS=6` gave identical expert IDs and 245,760 identical
+F32 values across 40 blocks and three inputs per block. In-place outputs
+also matched. The text head and Q8_0/BF16 mixed verifier logs are
+byte-identical to the previous run.
+
+On the 185/32-token workload above, compare `7b9445c` and this build
+with `OMP_NUM_THREADS=6`, both using `--hip`. Three fresh-process pairs
+alternated starting order and gave byte-identical text output.
+
+| Backend | Prefill 1 / 2 / 3 (tok/s) | Median | Decode 1 / 2 / 3 (tok/s) | Median |
+|---|---:|---:|---:|---:|
+| Old standalone HIP | 5.768 / 5.744 / 5.771 | 5.768 | 5.076 / 5.055 / 5.064 | 5.064 |
+| Standalone HIP + CPU experts in parallel | 8.356 / 8.321 / 8.355 | 8.355 | 6.930 / 6.884 / 6.949 | 6.930 |
+
+Median speedups are **1.45× prefill** and **1.37× decode**. For a
+matched-input throughput comparison, the pinned HIP and Vulkan builds
+replay the exact 185 prompt and 32 decode input IDs in `hip.tsv`, with
+16 GPU layers, six CPU threads, 128-token prefill batches, 4,096 context,
+flash attention and repacking off, mmap/lazy on and MTP off. This uses
+the model's own logits with the same forced decode inputs each time.
+The pinned GPU argmax matched the replay on 27–29 of 32 steps, so
+these are speed comparisons; the serial CPU trace remains the
+numerical oracle.
+
+| Pinned backend | Prefill (tok/s), three passes | Decode (tok/s), three passes |
+|---|---:|---:|
+| HIP | 102.609 / 118.433 / 117.252 | 17.814 / 18.522 / 18.662 |
+| Vulkan | 73.658 / 76.033 / 75.478 | 14.269 / 14.639 / 14.976 |
+
+Raw isolated and paired logs: `build/hip-engine.zw1lameS/` on Debian.
+The pinned replay source and logs are `pinned.cpp` and
+`pinned-{ROCm0,Vulkan0}.{tsv,log}` in `build/profile-text.BCbsmVQa/`.
+The original Strata service was verified after the window.
+
 ## Standalone Q8_0 vision projections
 
 `hip_q8_vision.cpp` compares native Q8_0 weights and activations against
