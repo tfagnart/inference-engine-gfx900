@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -326,6 +327,31 @@ struct HipFastContext::Impl {
     std::size_t bytes = 0, vram_total_used = 0, tensors = 0;
     int threads = 6;
     int ring_slots = 4096;
+    mutable std::mutex telemetry_mu;
+    HipFastContext::Telemetry cached_telemetry{};
+
+    void publish_telemetry() noexcept {
+        HipFastContext::Telemetry t;
+        t.vram_alloc_bytes = vram_total_used;
+        t.arena_bytes = arena.total_bytes();
+        t.zero_copy = arena.zero_copy_ok();
+        t.cache_slots = cache.num_slots();
+        t.cache_filled = cache.filled_slots();
+        t.cache_slot_bytes = cache.slot_bytes();
+        t.cache_promotions = cache.promotions();
+        t.decode_hits = cache.decode_hits;
+        t.decode_misses = cache.decode_misses;
+        t.prefill_hits = cache.prefill_hits;
+        t.prefill_misses = cache.prefill_misses;
+        t.mtp_present = mtp.present;
+        t.mtp_cache_slots = mtp.cache_slots;
+        t.mtp_cache_filled = mtp.cache_next_free;
+        t.mtp_cache_hits = mtp.cache_hits;
+        t.mtp_cache_misses = mtp.cache_misses;
+        t.mtp_cache_promos = mtp.cache_promos;
+        std::lock_guard<std::mutex> lock(telemetry_mu);
+        cached_telemetry = t;
+    }
 };
 
 HipFastContext::Impl::Impl(const GgufFile& w) {
@@ -640,12 +666,17 @@ HipFastContext::Impl::Impl(const GgufFile& w) {
     vram_total_used = free0 > free1 ? (free0 - free1) : 0;
     std::fprintf(stderr, "hip_fast_vram_bytes=%zu hip_fast_vram_alloc=%zu hip_fast_tensors=%zu\n",
                  bytes, vram_total_used, tensors);
+    publish_telemetry();
 }
 
 HipFastContext::HipFastContext(const GgufFile& weights) : impl_(std::make_unique<Impl>(weights)) {}
 HipFastContext::~HipFastContext() = default;
 std::size_t HipFastContext::resident_bytes() const noexcept { return impl_->bytes; }
 std::size_t HipFastContext::resident_tensors() const noexcept { return impl_->tensors; }
+HipFastContext::Telemetry HipFastContext::telemetry() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->telemetry_mu);
+    return impl_->cached_telemetry;
+}
 
 // ------------------------------------------------------------------------------------------
 // State: one sequence
@@ -2172,6 +2203,7 @@ struct HipFastState::Impl {
     HipFastState::SpecStats spec_stats_{};
     std::vector<std::pair<float, std::size_t>> scored;
     LayerHook hook;
+    PrefillProgress prefill_progress;
     hipGraphExec_t decode_graph = nullptr;
     std::array<hipGraphExec_t, 5> verify_graphs{};
     std::array<hipGraphExec_t, 2> mtp_draft_graphs{};
@@ -2183,6 +2215,7 @@ HipFastState::HipFastState(HipFastContext& context, const GgufFile& weights, con
     : impl_(std::make_unique<Impl>(context, weights, ngram_shard)) {}
 HipFastState::~HipFastState() = default;
 void HipFastState::set_layer_hook(LayerHook hook) { impl_->hook = std::move(hook); }
+void HipFastState::set_prefill_progress(PrefillProgress cb) { impl_->prefill_progress = std::move(cb); }
 bool HipFastState::has_mtp() const noexcept { return impl_->c.mtp.present && impl_->c.max_spec > 0; }
 void HipFastState::set_mtp_enabled(bool enabled) noexcept { impl_->mtp_enabled = enabled; }
 HipFastState::SpecStats HipFastState::spec_stats() const noexcept { return impl_->spec_stats_; }
@@ -2234,6 +2267,7 @@ void HipFastState::step(std::uint32_t token, std::span<float> logits) {
         if (m.c.hybrid) m.c.hybrid->end_graph();
         std::memcpy(logits.data(), S.h_logits.get(), static_cast<std::size_t>(kVocab) * 4);
         m.c.cache.post_decode_update(m.c.arena, S.h_all_chosen.get<std::int32_t>(), st);
+        m.c.publish_telemetry();
         return;
     }
 
@@ -2256,6 +2290,7 @@ void HipFastState::step(std::uint32_t token, std::span<float> logits) {
         std::memcpy(logits.data(), S.h_logits.get(), static_cast<std::size_t>(kVocab) * 4);
     }
     m.c.cache.post_decode_update(m.c.arena, S.h_all_chosen.get<std::int32_t>(), st);
+    m.c.publish_telemetry();
 }
 
 void HipFastState::prefill(std::span<const std::uint32_t> tokens, std::span<float> logits,
@@ -2320,6 +2355,8 @@ void HipFastState::prefill(std::span<const std::uint32_t> tokens, std::span<floa
         m.position += static_cast<std::size_t>(n);
         tokens = tokens.subspan(n);
         last_n = n;
+        m.c.publish_telemetry();
+        if (m.prefill_progress) m.prefill_progress(static_cast<std::size_t>(n));
     }
     if (!logits.empty()) {
         if (alive && !alive()) throw std::runtime_error("prefill cancelled");
@@ -2505,6 +2542,7 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
     m.spec_stats_.drafted += static_cast<std::uint64_t>(spec_k);
     m.spec_stats_.accepted += static_cast<std::uint64_t>(acc);
     m.spec_stats_.emitted += static_cast<std::uint64_t>(acc + 1);
+    m.c.publish_telemetry();
     return out;
 }
 
@@ -2525,11 +2563,13 @@ HipFastContext::HipFastContext(const GgufFile&) {
 HipFastContext::~HipFastContext() = default;
 std::size_t HipFastContext::resident_bytes() const noexcept { return 0; }
 std::size_t HipFastContext::resident_tensors() const noexcept { return 0; }
+HipFastContext::Telemetry HipFastContext::telemetry() const noexcept { return {}; }
 HipFastState::HipFastState(HipFastContext&, const GgufFile&, const GgufFile&) {
     throw std::runtime_error("this build has no HIP runtime");
 }
 HipFastState::~HipFastState() = default;
 void HipFastState::set_layer_hook(LayerHook) {}
+void HipFastState::set_prefill_progress(PrefillProgress) {}
 bool HipFastState::has_mtp() const noexcept { return false; }
 void HipFastState::set_mtp_enabled(bool) noexcept {}
 HipFastState::SpecStats HipFastState::spec_stats() const noexcept { return {}; }

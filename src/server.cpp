@@ -10,6 +10,8 @@
 #include "gguf.hpp"
 #include "hip_experts.hpp"
 #include "hip_fast.hpp"
+#include "monitor.hpp"
+#include "monitor_ui.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
 
@@ -18,18 +20,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -58,17 +66,57 @@ std::string dump_json(const json& value) {
 }
 
 constexpr std::string_view usage =
-    "Usage: gfx900-server [--models DIR] [--port N] [--hip] [--exact] [--spec N]\n"
+    "Usage: gfx900-server [--models DIR] [--host ADDR] [--port N] [--hip] [--exact] [--spec N]\n"
+    "                     [--metrics-log FILE] [--monitor-dir DIR]\n"
     "\n"
-    "  --models DIR   models directory (default: models)\n"
-    "  --port N       TCP port on 127.0.0.1 (default: 8080)\n"
-    "  --hip          run on the gfx900 GPU (fast mode by default; build with\n"
-    "                 -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
-    "  --exact        with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
-    "  --spec N       MTP speculative draft length 0..4 (default: 1 with --hip)\n";
+    "  --models DIR       models directory (default: models)\n"
+    "  --host ADDR        bind address (default: 127.0.0.1)\n"
+    "  --port N           TCP port (default: 8080)\n"
+    "  --hip              run on the gfx900 GPU (fast mode by default; build with\n"
+    "                     -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
+    "  --exact            with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
+    "  --spec N           MTP speculative draft length 0..4 (default: 1 with --hip)\n"
+    "  --metrics-log FILE append request history JSONL to FILE and reload on start\n"
+    "  --monitor-dir DIR  optional directory with index.html overriding embedded UI\n";
 
 double milliseconds(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+gfx900::CacheSnapshot to_cache_snapshot(const gfx900::HipFastContext* fast_ctx) {
+    if (!fast_ctx) return {};
+    const auto t = fast_ctx->telemetry();
+    gfx900::CacheSnapshot c;
+    c.vram_alloc_bytes = t.vram_alloc_bytes;
+    c.arena_bytes = t.arena_bytes;
+    c.zero_copy = t.zero_copy;
+    c.cache_slots = t.cache_slots;
+    c.cache_filled = t.cache_filled;
+    c.cache_slot_bytes = t.cache_slot_bytes;
+    c.cache_promotions = t.cache_promotions;
+    c.decode_hits = t.decode_hits;
+    c.decode_misses = t.decode_misses;
+    c.prefill_hits = t.prefill_hits;
+    c.prefill_misses = t.prefill_misses;
+    c.mtp_present = t.mtp_present;
+    c.mtp_cache_slots = t.mtp_cache_slots;
+    c.mtp_cache_filled = t.mtp_cache_filled;
+    c.mtp_cache_hits = t.mtp_cache_hits;
+    c.mtp_cache_misses = t.mtp_cache_misses;
+    c.mtp_cache_promos = t.mtp_cache_promos;
+    return c;
+}
+
+gfx900::SpecSnapshot to_spec_snapshot(const gfx900::HipFastState::SpecStats& st) {
+    return {st.cycles, st.drafted, st.accepted, st.emitted};
+}
+
+std::optional<std::string> read_file_opt(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
 }
 
 struct UsageError : std::runtime_error {
@@ -82,10 +130,13 @@ struct InvalidRequest : std::runtime_error {
 
 struct Options {
     std::filesystem::path models_dir = "models";
+    std::string host = "127.0.0.1";
     int port = 8080;
     bool hip = false;
     bool exact = false;
     int spec = -1;
+    std::filesystem::path metrics_log;
+    std::filesystem::path monitor_dir;
 };
 
 Options parse(int argc, char** argv) {
@@ -98,6 +149,8 @@ Options parse(int argc, char** argv) {
         };
         if (arg == "--models") {
             options.models_dir = value();
+        } else if (arg == "--host") {
+            options.host = std::string(value());
         } else if (arg == "--port") {
             const auto text = value();
             int port = 0;
@@ -118,6 +171,10 @@ Options parse(int argc, char** argv) {
                 throw UsageError("--spec must be an integer in 0..4");
             }
             options.spec = spec;
+        } else if (arg == "--metrics-log") {
+            options.metrics_log = value();
+        } else if (arg == "--monitor-dir") {
+            options.monitor_dir = value();
         } else {
             throw UsageError("unknown option " + std::string(arg));
         }
@@ -170,6 +227,8 @@ struct StreamState {
     std::size_t q_pos = 0;
     std::uint32_t next_tok = 0;
     bool done_eog = false;
+    std::unique_lock<std::mutex> inference_lock;
+    std::unique_ptr<gfx900::Monitor::RequestGuard> guard;
 };
 
 struct ChatParams {
@@ -206,23 +265,126 @@ bool serve(const Options& options) {
 
     // Preload before listening: one TextModel validates and uploads the HIP weights.
     // Per-request models reuse the resident tensors through the same backend.
+    std::size_t resident_bytes = 0;
+    std::size_t resident_tensors = 0;
+    bool mtp_available = false;
     {
         const auto preload = make_model();
         if (hip) {
-            std::cerr << "hip_resident_bytes=" << hip->resident_bytes()
-                      << " hip_resident_tensors=" << hip->resident_tensors() << '\n';
+            resident_bytes = hip->resident_bytes();
+            resident_tensors = hip->resident_tensors();
+            std::cerr << "hip_resident_bytes=" << resident_bytes
+                      << " hip_resident_tensors=" << resident_tensors << '\n';
+        } else if (fast_ctx) {
+            resident_bytes = fast_ctx->resident_bytes();
+            resident_tensors = fast_ctx->resident_tensors();
+            mtp_available = preload->fast_state() && preload->fast_state()->has_mtp();
         }
     }
 
+    const auto get_cache_snap = [&]() { return to_cache_snapshot(fast_ctx.get()); };
+    gfx900::EngineInfo engine_info;
+    engine_info.model_id = std::string(model_id);
+    engine_info.backend = fast_ctx ? "hip-fast" : (hip ? "hip-exact" : "cpu");
+    engine_info.host = options.host;
+    engine_info.port = options.port;
+    engine_info.spec_k = spec_k;
+    engine_info.mtp_available = mtp_available;
+    engine_info.context_limit = context;
+    engine_info.resident_bytes = resident_bytes;
+    engine_info.resident_tensors = resident_tensors;
+
+    gfx900::Monitor monitor(engine_info, get_cache_snap(), options.metrics_log);
+
     httplib::Server server;
-    // One worker: requests serialize, so exactly one inference runs at a time.
-    server.new_task_queue = [] { return new httplib::ThreadPool(1); };
-    // One request per connection: an idle keep-alive must not park the single worker.
+    // Multi-threaded HTTP pool so /monitor and /api/metrics stay responsive while
+    // inference runs; inference itself is strictly serialized by inference_mutex.
+    server.new_task_queue = [] { return new httplib::ThreadPool(8); };
+    // One request per connection: an idle keep-alive must not park a worker.
     server.set_keep_alive_max_count(1);
     server.set_tcp_nodelay(true);
     server.set_payload_max_length(max_body_bytes);
 
-    std::uint64_t ids = 0;
+    std::mutex inference_mutex;
+    std::atomic<std::uint64_t> ids{0};
+    std::atomic<int> sse_clients{0};
+
+    server.Get("/", [](const httplib::Request&, httplib::Response& res) {
+        res.set_redirect("/monitor", 302);
+    });
+
+    server.Get("/monitor", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache");
+        if (!options.monitor_dir.empty()) {
+            if (const auto custom = read_file_opt(options.monitor_dir / "index.html")) {
+                res.set_content(*custom, "text/html; charset=utf-8");
+                return;
+            }
+        }
+        const auto html = gfx900::monitor_html();
+        res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    });
+
+    server.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(monitor.health_json(), "application/json");
+    });
+
+    server.Get("/api/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("Access-Control-Allow-Origin", "*");
+        monitor.update_cache(get_cache_snap());
+        res.set_content(monitor.snapshot_json(), "application/json");
+    });
+
+    server.Get("/api/history", [&](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("Access-Control-Allow-Origin", "*");
+        std::size_t limit = gfx900::Monitor::kMaxHistory;
+        if (req.has_param("limit")) {
+            const auto text = req.get_param_value("limit");
+            std::size_t parsed = 0;
+            const auto [last, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+            if (ec == std::errc() && last == text.data() + text.size() && parsed > 0) {
+                limit = std::min(parsed, gfx900::Monitor::kMaxHistory);
+            }
+        }
+        res.set_content(monitor.history_json(limit), "application/json");
+    });
+
+    server.Post("/api/metrics/reset", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("Access-Control-Allow-Origin", "*");
+        monitor.reset();
+        res.set_content("{\"status\":\"ok\"}", "application/json");
+    });
+
+    server.Get("/api/metrics/stream", [&](const httplib::Request&, httplib::Response& res) {
+        int cur = sse_clients.load();
+        while (cur < 2 && !sse_clients.compare_exchange_weak(cur, cur + 1)) {}
+        if (cur >= 2) {
+            res.status = 503;
+            res.set_content("{\"error\":\"too many metric stream clients\"}", "application/json");
+            return;
+        }
+        struct SseLease {
+            std::atomic<int>& counter;
+            ~SseLease() { --counter; }
+        };
+        auto lease = std::make_shared<SseLease>(sse_clients);
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&monitor, &get_cache_snap, lease](std::size_t, httplib::DataSink& sink) {
+                if (!sink.is_writable()) return false;
+                monitor.update_cache(get_cache_snap());
+                const std::string payload = "event: metrics\ndata: " + monitor.snapshot_json() + "\n\n";
+                if (!sink.write(payload.data(), payload.size())) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                return sink.is_writable();
+            });
+    });
 
     const auto send_error = [](httplib::Response& res, int status, const std::string& type,
                                const std::string& message) {
@@ -288,12 +450,29 @@ bool serve(const Options& options) {
                               const httplib::Request& req, httplib::Response& res) {
         const auto alive = [&] { return !req.is_connection_closed(); };
         if (!alive()) return;
+        std::unique_lock<std::mutex> lock(inference_mutex);
+        if (!alive()) return;
         auto model = make_model();
         GreedyGenerator generator(*model, eog);
         auto* fast = model->fast_state();
         const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (use_mtp) fast->set_mtp_enabled(true);
-        std::uint32_t candidate = generator.prefill(prompt, {}, 0, 0, alive);
+        gfx900::Monitor::RequestGuard guard(
+            monitor, id, params.prompt, prompt.text_tokens, params.limit, false, use_mtp ? spec_k : 0,
+            get_cache_snap());
+        if (fast) {
+            fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
+        }
+        std::uint32_t candidate = 0;
+        try {
+            candidate = generator.prefill(prompt, {}, 0, 0, alive);
+        } catch (const std::exception& error) {
+            if (!alive()) return; // destructor records aborted
+            guard.fail(error.what(), {}, get_cache_snap());
+            throw;
+        }
+        guard.on_prefill_done(generator.prefill_ms(), !generator.is_eog(candidate), get_cache_snap());
+
         std::vector<std::uint32_t> generated;
         double decode_ms = 0.0;
         std::size_t decode_steps = 0;
@@ -302,9 +481,11 @@ bool serve(const Options& options) {
                 generated.push_back(candidate);
                 if (generated.size() == params.limit) break;
                 if (!alive()) return;
+                const auto prev_gen = generated.size();
                 const auto t0 = std::chrono::steady_clock::now();
                 const auto batch = fast->step_spec(candidate, spec_k);
-                decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
+                const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                decode_ms += step_ms;
                 ++decode_steps;
                 bool stop = false;
                 for (std::size_t j = 0; j + 1 < batch.size(); ++j) {
@@ -318,6 +499,9 @@ bool serve(const Options& options) {
                         break;
                     }
                 }
+                const std::size_t added = (generated.size() - prev_gen) +
+                                          (!stop && !generator.is_eog(batch.back()) ? 1 : 0);
+                guard.on_decode_step(added, step_ms, to_spec_snapshot(fast->spec_stats()), get_cache_snap());
                 if (stop) break;
                 candidate = batch.back();
             }
@@ -331,12 +515,17 @@ bool serve(const Options& options) {
                       << " generated_tokens=" << generated.size()
                       << " spec_k=" << spec_k << " spec_accept=" << acc << "%"
                       << std::setprecision(2) << " tok_per_cyc=" << tpc << '\n';
+            guard.complete(generated.size() == params.limit ? "length" : "stop", generated.size(),
+                           to_spec_snapshot(st), get_cache_snap());
         } else {
             while (!generator.is_eog(candidate)) {
                 generated.push_back(candidate);
                 if (generated.size() == params.limit) break;
                 if (!alive()) return;
+                const auto t0 = std::chrono::steady_clock::now();
                 candidate = generator.next();
+                const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                guard.on_decode_step(generator.is_eog(candidate) ? 0 : 1, step_ms, {}, get_cache_snap());
             }
             std::cerr << std::fixed << std::setprecision(1)
                       << "image_ms=0.0 text_tokens=" << prompt.text_tokens
@@ -344,6 +533,8 @@ bool serve(const Options& options) {
                       << " decode_ms=" << generator.decode_ms()
                       << " decode_steps=" << generator.decode_steps()
                       << " generated_tokens=" << generated.size() << '\n';
+            guard.complete(generated.size() == params.limit ? "length" : "stop", generated.size(),
+                           {}, get_cache_snap());
         }
         const json response = {
             {"id", id},
@@ -365,6 +556,7 @@ bool serve(const Options& options) {
     const auto stream = [&](const std::string& id, const ChatPrompt& prompt, const ChatParams& params,
                             httplib::Response& res) {
         auto state = std::make_shared<StreamState>();
+        state->inference_lock = std::unique_lock<std::mutex>(inference_mutex);
         state->id = id;
         state->created = std::time(nullptr);
         state->prompt = prompt;
@@ -375,8 +567,14 @@ bool serve(const Options& options) {
         state->spec_k = spec_k;
         state->use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (state->use_mtp) fast->set_mtp_enabled(true);
+        state->guard = std::make_unique<gfx900::Monitor::RequestGuard>(
+            monitor, id, params.prompt, prompt.text_tokens, params.limit, true,
+            state->use_mtp ? spec_k : 0, get_cache_snap());
+        if (fast) {
+            fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
+        }
 
-        const auto finish = [](StreamState& state, httplib::DataSink& sink, const char* reason) {
+        const auto finish = [get_cache_snap](StreamState& state, httplib::DataSink& sink, const char* reason) {
             // A character split across tokens ends here; replace sanitizes the tail.
             json delta = json::object();
             if (!state.pending.empty()) delta["content"] = state.pending;
@@ -395,7 +593,13 @@ bool serve(const Options& options) {
                       << " generated_tokens=" << state.completion_tokens;
             if (state.use_mtp) std::cerr << " spec_k=" << state.spec_k;
             std::cerr << '\n';
+            if (state.guard) {
+                auto* f = state.model ? state.model->fast_state() : nullptr;
+                const auto sp = (state.use_mtp && f) ? to_spec_snapshot(f->spec_stats()) : gfx900::SpecSnapshot{};
+                state.guard->complete(reason, state.completion_tokens, sp, get_cache_snap());
+            }
             sink.done();
+            if (state.inference_lock.owns_lock()) state.inference_lock.unlock();
             return true;
         };
 
@@ -404,7 +608,7 @@ bool serve(const Options& options) {
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [state, finish, &tokenizer](std::size_t, httplib::DataSink& sink) {
+            [state, finish, &tokenizer, get_cache_snap](std::size_t, httplib::DataSink& sink) {
                 // The provider runs outside the handler's try/catch; an exception
                 // here would escape into the worker thread, so abort the stream.
                 try {
@@ -417,22 +621,41 @@ bool serve(const Options& options) {
                         if (first) {
                             candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
                             state->next_tok = candidate;
+                            state->guard->on_prefill_done(state->generator->prefill_ms(),
+                                                          !state->generator->is_eog(candidate), get_cache_snap());
                         } else {
                             if (state->q_pos >= state->queued.size()) {
                                 auto* fast = state->model->fast_state();
                                 const auto t0 = std::chrono::steady_clock::now();
                                 state->queued = fast->step_spec(state->next_tok, state->spec_k);
-                                state->decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
+                                const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                                state->decode_ms += step_ms;
                                 ++state->decode_steps;
                                 state->q_pos = 0;
                                 state->next_tok = state->queued.back();
+                                std::size_t step_emitted = 0;
+                                for (const auto tok : state->queued) {
+                                    if (state->generator->is_eog(tok)) break;
+                                    if (state->completion_tokens + step_emitted >= state->limit) break;
+                                    ++step_emitted;
+                                }
+                                state->guard->on_decode_step(step_emitted, step_ms,
+                                                             to_spec_snapshot(fast->spec_stats()), get_cache_snap());
                             }
                             candidate = state->queued[state->q_pos++];
                         }
                     } else {
-                        candidate = first
-                            ? state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable)
-                            : state->generator->next();
+                        if (first) {
+                            candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                            state->guard->on_prefill_done(state->generator->prefill_ms(),
+                                                          !state->generator->is_eog(candidate), get_cache_snap());
+                        } else {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            candidate = state->generator->next();
+                            const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                            state->guard->on_decode_step(state->generator->is_eog(candidate) ? 0 : 1, step_ms, {},
+                                                         get_cache_snap());
+                        }
                     }
                     if (state->generator->is_eog(candidate)) {
                         state->done_eog = true;
@@ -451,6 +674,9 @@ bool serve(const Options& options) {
                     return sink.write(event.data(), event.size());
                 } catch (const std::exception& error) {
                     std::cerr << "gfx900-server: stream aborted: " << error.what() << '\n';
+                    if (state->guard && sink.is_writable()) {
+                        state->guard->fail(error.what(), {}, get_cache_snap());
+                    }
                     return false;
                 }
             });
@@ -461,6 +687,7 @@ bool serve(const Options& options) {
         try {
             request = json::parse(req.body);
         } catch (const json::exception&) {
+            monitor.record_rejected_request(400, "request body is not valid JSON");
             send_error(res, 400, "invalid_request_error", "request body is not valid JSON");
             return;
         }
@@ -472,20 +699,24 @@ bool serve(const Options& options) {
                 throw InvalidRequest("prompt plus max_tokens exceeds the " + std::to_string(context) +
                                     " token context");
             }
-            const auto id = "chatcmpl-" + std::to_string(ids++);
+            const auto id = "chatcmpl-" + std::to_string(ids.fetch_add(1));
             if (params.stream) {
                 stream(id, prompt, params, res);
             } else {
                 complete(id, prompt, params, req, res);
             }
         } catch (const InvalidRequest& error) {
+            monitor.record_rejected_request(400, error.what());
             send_error(res, 400, "invalid_request_error", error.what());
         } catch (const std::exception& error) {
-            if (!req.is_connection_closed()) send_error(res, 500, "server_error", error.what());
+            if (!req.is_connection_closed()) {
+                monitor.record_rejected_request(500, error.what());
+                send_error(res, 500, "server_error", error.what());
+            }
         }
     });
 
-    return server.listen("127.0.0.1", options.port);
+    return server.listen(options.host, options.port);
 }
 
 } // namespace
@@ -498,7 +729,7 @@ int main(int argc, char** argv) {
     try {
         const auto options = parse(argc, argv);
         if (!serve(options)) {
-            std::cerr << "gfx900-server: cannot listen on 127.0.0.1:" << options.port << '\n';
+            std::cerr << "gfx900-server: cannot listen on " << options.host << ':' << options.port << '\n';
             return EXIT_FAILURE;
         }
     } catch (const UsageError& error) {

@@ -266,6 +266,8 @@ public:
     }
 
     int num_slots() const noexcept { return num_slots_; }
+    int filled_slots() const noexcept { return next_free_; }
+    std::size_t slot_bytes() const noexcept { return slot_stride_; }
     bool enabled() const noexcept { return num_slots_ > 0; }
     bool has_free_slots() const noexcept { return next_free_ < num_slots_; }
 

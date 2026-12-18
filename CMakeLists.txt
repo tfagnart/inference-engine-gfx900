@@ -3,10 +3,16 @@ project(inference-engine-gfx900 LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wpedantic)
+find_package(Threads REQUIRED)
 
 add_library(gfx900-gguf STATIC src/gguf.cpp)
 target_compile_features(gfx900-gguf PUBLIC cxx_std_20)
 target_include_directories(gfx900-gguf PUBLIC src)
+
+add_library(gfx900-monitor STATIC src/monitor.cpp)
+target_compile_features(gfx900-monitor PUBLIC cxx_std_20)
+target_include_directories(gfx900-monitor PUBLIC src)
+target_link_libraries(gfx900-monitor PUBLIC Threads::Threads)
 
 add_executable(gfx900-inspect src/inspect.cpp)
 target_link_libraries(gfx900-inspect PRIVATE gfx900-gguf)
@@ -120,12 +126,23 @@ if(GFX900_LLAMA_CPP)
 
     # OpenAI-compatible text server; vendored cpp-httplib and nlohmann/json come
     # from the pinned llama.cpp checkout. No libllama and no mtmd.
-    add_executable(gfx900-server src/server.cpp)
+    set(GFX900_MONITOR_UI_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/monitor_ui.hpp")
+    add_custom_command(
+        OUTPUT "${GFX900_MONITOR_UI_HPP}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/tools/monitor/index.html"
+            "-DOUTPUT=${GFX900_MONITOR_UI_HPP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/monitor/index.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+        VERBATIM)
+    add_executable(gfx900-server src/server.cpp "${GFX900_MONITOR_UI_HPP}")
     target_include_directories(gfx900-server PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "${GFX900_LLAMA_CPP}/vendor/cpp-httplib"
         "${GFX900_LLAMA_CPP}/vendor")
     target_sources(gfx900-server PRIVATE "${GFX900_LLAMA_CPP}/vendor/cpp-httplib/httplib.cpp")
-    target_link_libraries(gfx900-server PRIVATE gfx900-chat)
+    target_link_libraries(gfx900-server PRIVATE gfx900-chat gfx900-monitor)
 
     if(GFX900_ROCM_SDK)
         # Fast mode: native Wave64 GEMV and layer kernels (no bit parity with the CPU oracle).
@@ -184,6 +201,10 @@ if(BUILD_TESTING)
     add_executable(gguf-test tests/gguf.cpp)
     target_link_libraries(gguf-test PRIVATE gfx900-embeddings)
     add_test(NAME gguf-reader COMMAND gguf-test)
+
+    add_executable(monitor-test tests/monitor.cpp)
+    target_link_libraries(monitor-test PRIVATE gfx900-monitor)
+    add_test(NAME monitor-metrics COMMAND monitor-test)
 
     add_executable(gfx900-check-embeddings tests/reference_embeddings.cpp)
     target_link_libraries(gfx900-check-embeddings PRIVATE gfx900-embeddings)

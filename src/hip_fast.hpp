@@ -27,6 +27,27 @@ public:
     std::size_t resident_bytes() const noexcept;
     std::size_t resident_tensors() const noexcept;
 
+    struct Telemetry {
+        std::size_t vram_alloc_bytes = 0;
+        std::size_t arena_bytes = 0;
+        bool zero_copy = false;
+        int cache_slots = 0;
+        int cache_filled = 0;
+        std::size_t cache_slot_bytes = 0;
+        std::uint64_t cache_promotions = 0;
+        std::uint64_t decode_hits = 0;
+        std::uint64_t decode_misses = 0;
+        std::uint64_t prefill_hits = 0;
+        std::uint64_t prefill_misses = 0;
+        bool mtp_present = false;
+        int mtp_cache_slots = 0;
+        int mtp_cache_filled = 0;
+        std::uint64_t mtp_cache_hits = 0;
+        std::uint64_t mtp_cache_misses = 0;
+        std::uint64_t mtp_cache_promos = 0;
+    };
+    Telemetry telemetry() const noexcept;
+
     struct Impl;
     Impl& impl() const noexcept { return *impl_; }
 
@@ -50,6 +71,10 @@ public:
     // Debug hook: called after each layer with the last cell's 4 x 2048 residual (forces a sync).
     using LayerHook = std::function<void(int layer, std::span<const float> residual)>;
     void set_layer_hook(LayerHook hook);
+
+    // Prefill progress callback: called after each chunk with the chunk token count.
+    using PrefillProgress = std::function<void(std::size_t chunk_tokens)>;
+    void set_prefill_progress(PrefillProgress cb);
 
     // Speculative decoding (MTP blk.40).
     struct SpecStats {

@@ -99,6 +99,27 @@ Pour le SDK OpenAI, utiliser `base_url="http://127.0.0.1:8080/v1"` et
 `api_key="local"`. Les images restent disponibles via
 `gfx900-generate --image`.
 
+## Monitoring temps réel
+
+`gfx900-server` embarque un tableau de bord web (zéro dépendance externe) et
+des endpoints JSON non-bloquants pendant l'inférence :
+
+- `--host 0.0.0.0` pour exposer le dashboard et l'API sur le réseau local / LXC.
+- `http://<ip>:8080/monitor` — interface web (débit PP/Decode temps réel,
+  moyennes et pics depuis le lancement, TTFT/P95, stats MTP, cache MoE, télémétrie
+  Vega 56 `amdgpu` + RAM LXC, graphique 180 s, historique des requêtes et export JSON/CSV).
+- `GET /api/metrics`, `GET /api/history`, `GET /api/metrics/stream` (SSE),
+  `POST /api/metrics/reset`, `GET /health`.
+- `--metrics-log <fichier.jsonl>` pour persister l'historique des requêtes sur disque.
+
+Un moniteur terminal (TUI `curses` pour SSH) et un serveur de démonstration sans GPU
+sont disponibles dans `tools/monitor/` :
+
+```sh
+python3 tools/monitor/gfx900-top.py --url http://127.0.0.1:8080
+python3 tools/monitor/demo_server.py --port 8080
+```
+
 Voir [les jalons et la méthode de validation](docs/development.md),
 [l’architecture et les sources](docs/architecture.md) et
 [la référence CPU](tools/reference/README.md) pour reproduire les premiers
