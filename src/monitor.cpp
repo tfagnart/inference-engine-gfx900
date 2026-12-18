@@ -26,9 +26,9 @@ double ms_since(std::chrono::steady_clock::time_point start,
 
 class JsonWriter {
 public:
-    void begin_obj() { out_.push_back('{'); need_comma_.push_back(false); }
+    void begin_obj() { comma(); out_.push_back('{'); need_comma_.push_back(false); }
     void end_obj() { out_.push_back('}'); need_comma_.pop_back(); }
-    void begin_arr() { out_.push_back('['); need_comma_.push_back(false); }
+    void begin_arr() { comma(); out_.push_back('['); need_comma_.push_back(false); }
     void end_arr() { out_.push_back(']'); need_comma_.pop_back(); }
 
     void key(std::string_view k) {

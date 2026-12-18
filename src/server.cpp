@@ -599,6 +599,8 @@ bool serve(const Options& options) {
                 state.guard->complete(reason, state.completion_tokens, sp, get_cache_snap());
             }
             sink.done();
+            state.generator.reset();
+            state.model.reset();
             if (state.inference_lock.owns_lock()) state.inference_lock.unlock();
             return true;
         };
@@ -677,6 +679,9 @@ bool serve(const Options& options) {
                     if (state->guard && sink.is_writable()) {
                         state->guard->fail(error.what(), {}, get_cache_snap());
                     }
+                    state->generator.reset();
+                    state->model.reset();
+                    if (state->inference_lock.owns_lock()) state->inference_lock.unlock();
                     return false;
                 }
             });
