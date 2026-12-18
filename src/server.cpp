@@ -458,7 +458,7 @@ bool serve(const Options& options) {
         const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (use_mtp) fast->set_mtp_enabled(true);
         gfx900::Monitor::RequestGuard guard(
-            monitor, id, params.prompt, prompt.text_tokens, params.limit, false, use_mtp ? spec_k : 0,
+            monitor, id, prompt.text_tokens, params.limit, false, use_mtp ? spec_k : 0,
             get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
@@ -568,7 +568,7 @@ bool serve(const Options& options) {
         state->use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (state->use_mtp) fast->set_mtp_enabled(true);
         state->guard = std::make_unique<gfx900::Monitor::RequestGuard>(
-            monitor, id, params.prompt, prompt.text_tokens, params.limit, true,
+            monitor, id, prompt.text_tokens, params.limit, true,
             state->use_mtp ? spec_k : 0, get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });

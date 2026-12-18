@@ -89,7 +89,6 @@ struct RequestRecord {
     std::string status = "completed"; // "completed" | "aborted" | "error"
     std::string finish_reason;
     bool stream = false;
-    std::string prompt_preview;
     std::size_t prompt_tokens = 0;
     std::size_t completion_tokens = 0;
     std::size_t max_tokens = 0;
@@ -144,7 +143,6 @@ public:
     public:
         RequestGuard(Monitor& monitor,
                      std::string id,
-                     std::string_view prompt_text,
                      std::size_t prompt_tokens,
                      std::size_t max_tokens,
                      bool stream,
@@ -178,7 +176,6 @@ public:
     };
 
     void begin_request(std::string id,
-                       std::string_view prompt_text,
                        std::size_t prompt_tokens,
                        std::size_t max_tokens,
                        bool stream,
@@ -217,7 +214,6 @@ private:
         bool active = false;
         std::string state = "idle"; // "idle" | "prefill" | "decode"
         std::string id;
-        std::string prompt_preview;
         bool stream = false;
         std::size_t prompt_tokens = 0;
         std::size_t prefill_done_tokens = 0;

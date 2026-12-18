@@ -102,7 +102,7 @@ def print_once(url, data):
                 f"  {fmt_time(r.get('timestamp_ms'))} {r.get('id','-'):<12} {r.get('status','-'):<9} "
                 f"{r.get('prompt_tokens',0):>5}->{r.get('completion_tokens',0):<5} "
                 f"PP={r.get('pp_tps',0.0):>6.1f} t/s  Dec={r.get('decode_tps',0.0):>5.1f} t/s  "
-                f"TTFT={r.get('ttft_ms',0.0):>6.0f}ms  {r.get('prompt_preview','')[:50]}"
+                f"TTFT={r.get('ttft_ms',0.0):>6.0f}ms"
             )
 
 
@@ -191,7 +191,7 @@ def run_tui(stdscr, url, interval):
             safe_add(stdscr, 2, 12, "En attente d'une requete...")
         else:
             prog = (a.get("prefill_done_tokens", 0) / max(1, a.get("prompt_tokens", 1)) * 100.0) if st == "prefill" else (a.get("completion_tokens", 0) / max(1, a.get("max_tokens", 1)) * 100.0)
-            safe_add(stdscr, 2, 12, f"{a.get('id','-')}  {bar(prog, 14)}  PP={a.get('live_pp_tps',0.0):.1f} t/s  Dec={a.get('live_decode_tps',0.0):.1f} t/s  {a.get('prompt_preview','')[:40]}")
+            safe_add(stdscr, 2, 12, f"{a.get('id','-')}  {bar(prog, 14)}  PP={a.get('live_pp_tps',0.0):.1f} t/s  Dec={a.get('live_decode_tps',0.0):.1f} t/s")
 
         pp_spark = sparkline([p.get("pp_tps", 0.0) for p in series], 24)
         dec_spark = sparkline([p.get("decode_tps", 0.0) for p in series], 24)
@@ -210,7 +210,7 @@ def run_tui(stdscr, url, interval):
         ram_t = (host.get("ram_total_bytes") or 0) / (1024 ** 3)
         safe_add(stdscr, 8, 1, f"{gpu_str} | RAM {ram_u:.1f}/{ram_t:.1f}G | CPU {host.get('cpu_pct') or 0:.1f}%", curses.color_pair(3))
 
-        safe_add(stdscr, 10, 1, f"{'TIME':<9} {'ID':<11} {'STATUS':<9} {'TOKS':<12} {'TTFT':>7} {'PP t/s':>8} {'DEC t/s':>8} {'MTP':>7} {'HIT%':>6}  PROMPT", curses.A_BOLD | curses.A_UNDERLINE)
+        safe_add(stdscr, 10, 1, f"{'TIME':<9} {'ID':<11} {'STATUS':<9} {'TOKS':<12} {'TTFT':>7} {'PP t/s':>8} {'DEC t/s':>8} {'MTP':>7} {'HIT%':>6}", curses.A_BOLD | curses.A_UNDERLINE)
         max_rows = max(1, h - 13)
         scroll = min(scroll, max(0, len(hist) - max_rows))
         for idx, r in enumerate(hist[scroll : scroll + max_rows]):
@@ -223,7 +223,7 @@ def run_tui(stdscr, url, interval):
             line = (
                 f"{fmt_time(r.get('timestamp_ms')):<9} {r.get('id','-'):<11} {st_r:<9} {toks:<12} "
                 f"{r.get('ttft_ms',0.0):>6.0f}m {r.get('pp_tps',0.0):>8.1f} {r.get('decode_tps',0.0):>8.1f} "
-                f"{mtp_s:>7} {hit:>6}  {r.get('prompt_preview','')}"
+                f"{mtp_s:>7} {hit:>6}"
             )
             safe_add(stdscr, y, 1, line, col if st_r != "completed" else 0)
 

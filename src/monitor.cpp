@@ -24,38 +24,6 @@ double ms_since(std::chrono::steady_clock::time_point start,
     return std::max(0.0, std::chrono::duration<double, std::milli>(end - start).count());
 }
 
-// Truncates UTF-8 text safely without splitting a multi-byte codepoint, collapsing
-// newlines/tabs to spaces so previews stay single-line.
-std::string make_prompt_preview(std::string_view text, std::size_t max_bytes = 160) {
-    std::string clean;
-    clean.reserve(std::min(text.size(), max_bytes + 4));
-    bool prev_space = false;
-    for (unsigned char ch : text) {
-        if (ch == '\r' || ch == '\n' || ch == '\t') {
-            if (!prev_space && !clean.empty()) {
-                clean.push_back(' ');
-                prev_space = true;
-            }
-        } else if (ch < 0x20) {
-            continue;
-        } else {
-            clean.push_back(static_cast<char>(ch));
-            prev_space = (ch == ' ');
-        }
-        if (clean.size() >= max_bytes + 4) break;
-    }
-    while (!clean.empty() && clean.back() == ' ') clean.pop_back();
-    if (clean.size() <= max_bytes) return clean;
-
-    std::size_t cut = max_bytes;
-    while (cut > 0 && (static_cast<unsigned char>(clean[cut]) & 0xc0u) == 0x80u) {
-        --cut;
-    }
-    clean.resize(cut);
-    clean.append("...");
-    return clean;
-}
-
 class JsonWriter {
 public:
     void begin_obj() { out_.push_back('{'); need_comma_.push_back(false); }
@@ -186,7 +154,6 @@ void write_request_record(JsonWriter& j, const RequestRecord& r) {
     j.kv("status", r.status);
     j.kv("finish_reason", r.finish_reason);
     j.kv("stream", r.stream);
-    j.kv("prompt_preview", r.prompt_preview);
     j.kv("prompt_tokens", static_cast<std::uint64_t>(r.prompt_tokens));
     j.kv("completion_tokens", static_cast<std::uint64_t>(r.completion_tokens));
     j.kv("max_tokens", static_cast<std::uint64_t>(r.max_tokens));
@@ -324,7 +291,6 @@ bool parse_flat_json_line(std::string_view line, RequestRecord& out) {
             if (key == "id") { rec.id = std::move(v); has_id = true; }
             else if (key == "status") rec.status = std::move(v);
             else if (key == "finish_reason") rec.finish_reason = std::move(v);
-            else if (key == "prompt_preview") rec.prompt_preview = std::move(v);
             else if (key == "error") rec.error = std::move(v);
         } else if (line.substr(i, 4) == "true") {
             i += 4;
@@ -386,14 +352,13 @@ bool parse_flat_json_line(std::string_view line, RequestRecord& out) {
 
 Monitor::RequestGuard::RequestGuard(Monitor& monitor,
                                     std::string id,
-                                    std::string_view prompt_text,
                                     std::size_t prompt_tokens,
                                     std::size_t max_tokens,
                                     bool stream,
                                     int spec_k,
                                     const CacheSnapshot& cache_snap)
     : monitor_(monitor), last_cache_(cache_snap) {
-    monitor_.begin_request(std::move(id), prompt_text, prompt_tokens, max_tokens, stream, spec_k, cache_snap);
+    monitor_.begin_request(std::move(id), prompt_tokens, max_tokens, stream, spec_k, cache_snap);
 }
 
 Monitor::RequestGuard::~RequestGuard() {
@@ -490,7 +455,6 @@ void Monitor::sample_now() {
 }
 
 void Monitor::begin_request(std::string id,
-                            std::string_view prompt_text,
                             std::size_t prompt_tokens,
                             std::size_t max_tokens,
                             bool stream,
@@ -502,7 +466,6 @@ void Monitor::begin_request(std::string id,
     active_.active = true;
     active_.state = "prefill";
     active_.id = std::move(id);
-    active_.prompt_preview = make_prompt_preview(prompt_text);
     active_.stream = stream;
     active_.prompt_tokens = prompt_tokens;
     active_.max_tokens = max_tokens;
@@ -651,7 +614,6 @@ void Monitor::finish_request(std::string_view status,
         rec.status = std::string(status);
         rec.finish_reason = std::string(finish_reason);
         rec.stream = active_.stream;
-        rec.prompt_preview = std::move(active_.prompt_preview);
         rec.prompt_tokens = active_.prompt_tokens;
         rec.completion_tokens = comp_toks;
         rec.max_tokens = active_.max_tokens;
@@ -695,7 +657,6 @@ void Monitor::record_rejected_request(int status_code, std::string_view error_ms
         rec.status = "error";
         rec.finish_reason = "http_" + std::to_string(status_code);
         rec.error = std::string(error_msg);
-        rec.prompt_preview = make_prompt_preview(error_msg);
         history_.push_front(rec);
         while (history_.size() > kMaxHistory) {
             history_.pop_back();
@@ -997,7 +958,6 @@ std::string Monitor::snapshot_json() const {
     j.begin_obj();
     j.kv("state", active_.active ? active_.state : "idle");
     j.kv("id", active_.id);
-    j.kv("prompt_preview", active_.prompt_preview);
     j.kv("stream", active_.stream);
     j.kv("prompt_tokens", static_cast<std::uint64_t>(active_.prompt_tokens));
     j.kv("prefill_done_tokens", static_cast<std::uint64_t>(active_.prefill_done_tokens));

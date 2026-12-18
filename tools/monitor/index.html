@@ -316,7 +316,7 @@
     <div class="hist-head">
       <div class="card-title" style="margin:0">Historique des requetes (<span id="h-count">0</span>)</div>
       <div class="hist-filters">
-        <input id="h-search" type="search" placeholder="Filtrer prompt ou ID...">
+        <input id="h-search" type="search" placeholder="Filtrer par ID ou finish...">
         <button class="pill-btn active" data-st="all">Toutes</button>
         <button class="pill-btn" data-st="completed">OK</button>
         <button class="pill-btn" data-st="aborted">Annulees</button>
@@ -329,7 +329,7 @@
       <table>
         <thead>
           <tr>
-            <th>Heure</th><th>ID</th><th>Statut</th><th>Mode</th><th>Prompt</th>
+            <th>Heure</th><th>ID</th><th>Statut</th><th>Mode</th>
             <th>Tokens (PP/Gen)</th><th>TTFT</th><th>Prefill</th><th>Decode</th>
             <th>MTP</th><th>Cache Hit</th><th>Total</th>
           </tr>
@@ -448,7 +448,7 @@
 
   $('btn-exp-csv').addEventListener('click', () => {
     if (!latest) return;
-    const cols = ['id','timestamp_ms','status','finish_reason','stream','prompt_tokens','completion_tokens','ttft_ms','prefill_ms','decode_ms','total_ms','pp_tps','decode_tps','mtp_accept_pct','mtp_tok_per_cycle','cache_decode_hit_pct','prompt_preview'];
+    const cols = ['id','timestamp_ms','status','finish_reason','stream','prompt_tokens','completion_tokens','ttft_ms','prefill_ms','decode_ms','total_ms','pp_tps','decode_tps','mtp_accept_pct','mtp_tok_per_cycle','cache_decode_hit_pct'];
     const esc = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
     const rows = [cols.join(',')].concat((latest.history || []).map(r => cols.map(c => esc(r[c])).join(',')));
     downloadFile('gfx900-history.csv', rows.join('\n'), 'text/csv');
@@ -483,7 +483,7 @@
       return;
     }
 
-    $('act-prompt').textContent = `[${a.id}] ${a.prompt_preview || ''}`;
+    $('act-prompt').textContent = `[${a.id}] ${a.stream ? 'SSE' : 'JSON'} — ${a.prompt_tokens || 0} tok prompt`;
     let pct = 0;
     if (st === 'prefill' && a.prompt_tokens > 0) {
       pct = Math.min(100, 100 * (a.prefill_done_tokens || 0) / a.prompt_tokens);
@@ -688,7 +688,7 @@
     const q = $('h-search').value.trim().toLowerCase();
     const filtered = items.filter(r => {
       if (statusFilter !== 'all' && r.status !== statusFilter) return false;
-      if (q && !(r.id || '').toLowerCase().includes(q) && !(r.prompt_preview || '').toLowerCase().includes(q)) return false;
+      if (q && !(r.id || '').toLowerCase().includes(q) && !(r.finish_reason || '').toLowerCase().includes(q) && !(r.status || '').toLowerCase().includes(q) && !(r.error || '').toLowerCase().includes(q)) return false;
       return true;
     });
     $('h-count').textContent = filtered.length;
@@ -702,7 +702,6 @@
         <td>${r.id || '-'}</td>
         <td class="${stCls}">${r.status}</td>
         <td>${r.stream ? 'SSE' : 'JSON'}</td>
-        <td class="prompt-cell" title="${(r.prompt_preview || '').replace(/"/g, '&quot;')}">${r.prompt_preview || '-'}</td>
         <td>${r.prompt_tokens || 0} → ${r.completion_tokens || 0}</td>
         <td>${fmtNum(r.ttft_ms, 0)} ms</td>
         <td style="color:var(--cyan)">${fmtNum(r.pp_tps, 1)} t/s</td>
@@ -720,9 +719,8 @@
       if (expandedId === r.id) {
         const dr = document.createElement('tr');
         dr.className = 'detail-row';
-        dr.innerHTML = `<td colspan="12">
-          <div><b>Prompt:</b> ${(r.prompt_preview || '').replace(/</g, '&lt;')}</div>
-          <div style="margin-top:4px"><b>Timings:</b> prefill=${fmtNum(r.prefill_ms,1)}ms, decode=${fmtNum(r.decode_ms,1)}ms, total=${fmtNum(r.total_ms,1)}ms, steps=${r.decode_steps}, finish=${r.finish_reason || '-'}
+        dr.innerHTML = `<td colspan="11">
+          <div><b>Timings:</b> prefill=${fmtNum(r.prefill_ms,1)}ms, decode=${fmtNum(r.decode_ms,1)}ms, total=${fmtNum(r.total_ms,1)}ms, steps=${r.decode_steps}, finish=${r.finish_reason || '-'}
           ${r.mtp_cycles ? ` | <b>MTP:</b> ${r.mtp_accepted}/${r.mtp_drafted} (${r.mtp_cycles} cycles)` : ''}
           ${r.error ? ` | <span class="st-er">Erreur: ${r.error}</span>` : ''}</div>
         </td>`;

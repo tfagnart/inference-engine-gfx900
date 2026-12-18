@@ -47,10 +47,10 @@ class MockState:
         self.cache_promos = 2480
 
         now_ms = int(time.time() * 1000)
-        for i, (pt, ct, pp, dec, preview) in enumerate([
-            (4096, 256, 684.2, 59.7, "Analyse architecture Vega 56 HBM2 bandwidth & cache MoE"),
-            (198, 512, 207.3, 54.8, "Ecris un serveur HTTP asynchrone en C++20 avec epoll"),
-            (8192, 128, 671.5, 60.4, "Resume ce diff de noyau hip_fast_kernels.hip"),
+        for i, (pt, ct, pp, dec) in enumerate([
+            (4096, 256, 684.2, 59.7),
+            (198, 512, 207.3, 54.8),
+            (8192, 128, 671.5, 60.4),
         ]):
             pp_ms = (pt / pp) * 1000.0
             dec_ms = (ct / dec) * 1000.0
@@ -60,7 +60,6 @@ class MockState:
                 "status": "completed",
                 "finish_reason": "stop",
                 "stream": True,
-                "prompt_preview": preview,
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
                 "max_tokens": 512,
@@ -99,7 +98,7 @@ class MockState:
 
     def _idle_active(self):
         return {
-            "state": "idle", "id": "", "prompt_preview": "", "stream": False,
+            "state": "idle", "id": "", "stream": False,
             "prompt_tokens": 0, "prefill_done_tokens": 0, "completion_tokens": 0,
             "max_tokens": 0, "decode_steps": 0, "elapsed_ms": 0.0, "prefill_ms": 0.0,
             "decode_ms": 0.0, "ttft_ms": 0.0, "live_pp_tps": 0.0, "live_decode_tps": 0.0,
@@ -287,7 +286,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/v1/chat/completions":
             req = json.loads(raw.decode("utf-8"))
-            prompt = req.get("messages", [{}])[0].get("content", "test")
             max_toks = min(128, int(req.get("max_tokens", 32)))
             stream = bool(req.get("stream", False))
             with STATE.lock:
@@ -298,7 +296,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     **STATE._idle_active(),
                     "state": "prefill",
                     "id": rid,
-                    "prompt_preview": prompt[:120],
                     "stream": stream,
                     "prompt_tokens": 256,
                     "max_tokens": max_toks,
@@ -350,7 +347,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE.peak_decode_tps = max(STATE.peak_decode_tps, dec_tps)
                 STATE.history.appendleft({
                     "id": rid, "timestamp_ms": int(time.time() * 1000), "status": "completed",
-                    "finish_reason": "stop", "stream": stream, "prompt_preview": prompt[:120],
+                    "finish_reason": "stop", "stream": stream,
                     "prompt_tokens": 256, "completion_tokens": len(out_tokens), "max_tokens": max_toks,
                     "decode_steps": len(out_tokens), "ttft_ms": pp_ms, "prefill_ms": pp_ms,
                     "decode_ms": dec_ms, "total_ms": pp_ms + dec_ms, "pp_tps": pp_tps,

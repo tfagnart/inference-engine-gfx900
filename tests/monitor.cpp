@@ -48,7 +48,7 @@ int main() {
 
         // 1. Completed request with prefill progress + MTP decode steps + cache delta
         {
-            Monitor::RequestGuard g(mon, "req-1", "Hello\nworld\t\"test\"", 1000, 100, true, 1, cache);
+            Monitor::RequestGuard g(mon, "req-1", 1000, 100, true, 1, cache);
             g.on_prefill_progress(512, cache);
             const auto mid = mon.snapshot_json();
             assert_contains(mid, "\"state\":\"prefill\"");
@@ -78,10 +78,11 @@ int main() {
         assert_contains(after1, "\"requests_completed\":1");
         assert_contains(after1, "\"avg_pp_tps\":500.00");
         assert_contains(after1, "\"cache_decode_hit_pct\":92.31"); // 120 / 130
+        assert(after1.find("prompt_preview") == std::string::npos);
 
         // 2. Aborted request via RAII destructor
         {
-            Monitor::RequestGuard g(mon, "req-abort", "Aborted prompt", 500, 64, true, 1, cache);
+            Monitor::RequestGuard g(mon, "req-abort", 500, 64, true, 1, cache);
             g.on_prefill_done(1000.0, true, cache);
         }
         const auto after2 = mon.snapshot_json();
@@ -95,7 +96,7 @@ int main() {
 
         // 4. Ring buffer cap (>200 requests)
         for (int i = 0; i < 210; ++i) {
-            Monitor::RequestGuard g(mon, "bulk-" + std::to_string(i), "prompt", 100, 10, false, 0, cache);
+            Monitor::RequestGuard g(mon, "bulk-" + std::to_string(i), 100, 10, false, 0, cache);
             g.on_prefill_done(200.0, true, cache);
             g.on_decode_step(9, 100.0, {}, cache);
             g.complete("length", 10, {}, cache);
@@ -117,7 +118,7 @@ int main() {
             }
         });
         for (int i = 0; i < 40; ++i) {
-            Monitor::RequestGuard g(mon, "mt-" + std::to_string(i), "concurrent", 64, 8, false, 0, cache);
+            Monitor::RequestGuard g(mon, "mt-" + std::to_string(i), 64, 8, false, 0, cache);
             g.on_prefill_done(100.0, true, cache);
             g.on_decode_step(7, 50.0, {}, cache);
             g.complete("stop", 8, {}, cache);
@@ -137,6 +138,7 @@ int main() {
         Monitor reloaded(info, cache, log_path, false);
         const auto hist = reloaded.history_json();
         assert_contains(hist, "\"mt-39\"");
+        assert(hist.find("prompt_preview") == std::string::npos);
         // Fresh launch starts session averages at 0
         assert_contains(reloaded.snapshot_json(), "\"requests_completed\":0");
     }
