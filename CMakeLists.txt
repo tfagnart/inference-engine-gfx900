@@ -39,7 +39,7 @@ if(GFX900_LLAMA_CPP)
     # its symbols exist in every build and --hip fails loudly on CPU-only binaries.
     add_library(gfx900-text STATIC src/linear_layer.cpp src/delta_net.cpp src/moe.cpp src/cpu_matvec.cpp
         src/ple.cpp src/text_layers.cpp src/hyper_connection.cpp src/sparse_indexer.cpp src/sparse_attention.cpp
-        src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp src/hip_experts.cpp)
+        src/sparse_layer.cpp src/logit_head.cpp src/text_model.cpp src/hip_experts.cpp src/hip_fast.cpp)
     target_include_directories(gfx900-text PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
     target_compile_options(gfx900-text PRIVATE -mfma -ffp-contract=off)
     target_link_libraries(gfx900-text PUBLIC gfx900-embeddings PRIVATE
@@ -70,6 +70,7 @@ if(GFX900_LLAMA_CPP)
         target_include_directories(gfx900-text SYSTEM PRIVATE "${GFX900_ROCM_SDK}/include")
         set_source_files_properties(src/hip_experts.cpp PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
         target_link_libraries(gfx900-text PRIVATE "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
+            "${GFX900_ROCM_SDK}/lib/librocblas.so"
             "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
 
         # Same validated kernel recipe for the Q6_K output head; the probe matched
@@ -125,6 +126,57 @@ if(GFX900_LLAMA_CPP)
         "${GFX900_LLAMA_CPP}/vendor")
     target_sources(gfx900-server PRIVATE "${GFX900_LLAMA_CPP}/vendor/cpp-httplib/httplib.cpp")
     target_link_libraries(gfx900-server PRIVATE gfx900-chat)
+
+    if(GFX900_ROCM_SDK)
+        # Fast mode: native Wave64 GEMV and layer kernels (no bit parity with the CPU oracle).
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_kernels.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_kernels.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_kernels.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_kernels.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_kernels.hpp"
+            VERBATIM)
+        target_sources(gfx900-text PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_kernels.o")
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_ops.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_ops.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_ops.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_ops.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_kernels.hpp"
+            VERBATIM)
+        target_sources(gfx900-text PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_ops.o")
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_iq.o"
+            COMMAND "${GFX900_ROCM_SDK}/lib/llvm/bin/clang++" -std=c++20 -O3 -Wall -Wextra -Wpedantic -Werror
+                --offload-arch=gfx900 "--rocm-path=${GFX900_ROCM_SDK}" -x hip
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_iq.hip"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_iq.o"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_iq.hip"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_iq.hpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/hip_fast_pack.hpp"
+            VERBATIM)
+        target_sources(gfx900-text PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/hip_fast_iq.o" src/hip_fast_iq_tables.cpp)
+        set_source_files_properties(src/hip_fast_iq_tables.cpp PROPERTIES
+            COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__"
+            INCLUDE_DIRECTORIES "${GFX900_LLAMA_CPP}/ggml/src"
+            COMPILE_OPTIONS "-Wno-unused-const-variable;-Wno-unused-variable")
+        set_source_files_properties(src/hip_fast.cpp PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__")
+
+        add_executable(gfx900-fast-verify tools/fast_verify.cpp)
+        target_compile_definitions(gfx900-fast-verify PRIVATE __HIP_PLATFORM_AMD__)
+        target_include_directories(gfx900-fast-verify SYSTEM PRIVATE "${GFX900_ROCM_SDK}/include"
+            "${GFX900_LLAMA_CPP}/ggml/include")
+        target_link_libraries(gfx900-fast-verify PRIVATE gfx900-chat "${GFX900_ROCM_SDK}/lib/libamdhip64.so"
+            "${GFX900_ROCM_SDK}/lib/librocblas.so"
+            "-Wl,-rpath-link,${GFX900_ROCM_SDK}/lib")
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(gfx900-fast-verify PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+    endif()
 endif()
 
 include(CTest)

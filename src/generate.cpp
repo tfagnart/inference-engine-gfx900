@@ -13,6 +13,7 @@
 #include "chat.hpp"
 #include "gguf.hpp"
 #include "hip_experts.hpp"
+#include "hip_fast.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
 #include "vision_encoder.hpp"
@@ -54,15 +55,16 @@ constexpr std::size_t default_tokens = 128;
 constexpr std::size_t max_tokens = 131072;
 
 constexpr std::string_view usage =
-    "Usage: gfx900-generate [--models DIR] [--image FILE [--projector FILE]] [--tokens N] [--hip] -- PROMPT\n"
+    "Usage: gfx900-generate [--models DIR] [--image FILE [--projector FILE]] [--tokens N] [--hip] [--exact] -- PROMPT\n"
     "\n"
     "  --models DIR      models directory (default: models)\n"
     "  --image FILE      optional PNG/JPEG image placed before the prompt\n"
     "  --projector FILE  vision projector GGUF (default: DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf)\n"
     "  --tokens N        generation limit, 1..131072 (default: 128)\n"
-    "  --hip             run the IQ3_XXS expert projections, the Q6_K output head and the\n"
-    "                    Q8_0 vision projections on the gfx900 GPU (build with\n"
+    "  --hip             run on the gfx900 GPU (fast mode by default; build with\n"
     "                    -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
+    "  --exact           with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
+    "  --spec N          MTP speculative draft length 0..4 (default: 3 with --hip)\n"
     "  -- PROMPT         one prompt; a lone prompt not starting with '-' may skip '--'\n";
 
 struct UsageError : std::runtime_error {
@@ -74,7 +76,9 @@ struct Options {
     std::optional<std::filesystem::path> image_path;
     std::optional<std::filesystem::path> projector_path;
     std::size_t tokens = default_tokens;
+    int spec = -1;
     bool hip = false;
+    bool exact = false;
     std::string prompt;
 };
 
@@ -113,6 +117,16 @@ Options parse(int argc, char** argv) {
                 options.tokens = tokens;
             } else if (arg == "--hip") {
                 options.hip = true;
+            } else if (arg == "--exact") {
+                options.exact = true;
+            } else if (arg == "--spec") {
+                const auto text = value();
+                int s = -1;
+                const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), s);
+                if (error != std::errc() || last != text.data() + text.size() || s < 0 || s > 4) {
+                    throw UsageError("--spec must be an integer in 0..4");
+                }
+                options.spec = s;
             } else {
                 throw UsageError("unknown option " + std::string(arg));
             }
@@ -178,7 +192,9 @@ VisionResult run_vision(const std::filesystem::path& projector_path, const std::
 }
 
 void generate(const Options& options) {
-    auto hip = options.hip ? std::make_unique<gfx900::HipExperts>() : nullptr;
+    const bool use_exact = options.hip && options.exact;
+    const bool use_fast = options.hip && !options.exact;
+    auto hip = use_exact ? std::make_unique<gfx900::HipExperts>() : nullptr;
     const GgufFile weights(options.models_dir / weights_name);
     const GgufFile shard(options.models_dir / ngram_name);
     const Tokenizer tokenizer(weights);
@@ -201,7 +217,9 @@ void generate(const Options& options) {
                                  std::to_string(*context) + " token context");
     }
 
-    TextModel model(weights, shard, hip.get());
+    auto fast_ctx = use_fast ? std::make_unique<gfx900::HipFastContext>(weights) : nullptr;
+    TextModel model = fast_ctx ? TextModel(weights, shard, fast_ctx.get())
+                               : TextModel(weights, shard, hip.get());
     if (hip) {
         std::cerr << "hip_resident_bytes=" << hip->resident_bytes()
                   << " hip_resident_tensors=" << hip->resident_tensors() << '\n';
@@ -211,23 +229,63 @@ void generate(const Options& options) {
                   << " hip_vision_tensors=" << vision.hip_tensors << '\n';
     }
 
-    // Greedy decode. The first token comes from prefill logits without an extra call;
-    // the loop never runs a forward pass whose logits go unused.
     GreedyGenerator generator(model, eog);
+    const int spec_k = (options.spec >= 0) ? options.spec : (use_fast && !options.image_path ? 3 : 0);
+    auto* fast = model.fast_state();
+    const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp() && !options.image_path);
+    if (use_mtp) fast->set_mtp_enabled(true);
+
     std::uint32_t next = generator.prefill(prompt, vision.rows, vision.nx, vision.ny);
     std::vector<std::uint32_t> generated;
-    while (!generator.is_eog(next)) {
-        generated.push_back(next);
-        if (generated.size() == options.tokens) break;
-        next = generator.next();
+    double decode_ms = 0.0;
+    std::size_t decode_steps = 0;
+    if (use_mtp) {
+        while (!generator.is_eog(next)) {
+            generated.push_back(next);
+            if (generated.size() == options.tokens) break;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto batch = fast->step_spec(next, spec_k);
+            decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
+            ++decode_steps;
+            bool stop = false;
+            for (std::size_t j = 0; j + 1 < batch.size(); ++j) {
+                if (generator.is_eog(batch[j]) || generated.size() == options.tokens) {
+                    stop = true;
+                    break;
+                }
+                generated.push_back(batch[j]);
+                if (generated.size() == options.tokens) {
+                    stop = true;
+                    break;
+                }
+            }
+            if (stop) break;
+            next = batch.back();
+        }
+    } else {
+        while (!generator.is_eog(next)) {
+            generated.push_back(next);
+            if (generated.size() == options.tokens) break;
+            next = generator.next();
+        }
+        decode_ms = generator.decode_ms();
+        decode_steps = generator.decode_steps();
     }
 
     std::cout << tokenizer.decode(generated) << '\n';
     std::cerr << std::fixed << std::setprecision(1)
               << "image_ms=" << vision.image_ms << " image_rows=" << vision.image_rows
               << " text_tokens=" << prompt.text_tokens << " prefill_ms=" << generator.prefill_ms()
-              << " decode_ms=" << generator.decode_ms() << " decode_steps=" << generator.decode_steps()
-              << " generated_tokens=" << generated.size() << '\n';
+              << " decode_ms=" << decode_ms << " decode_steps=" << decode_steps
+              << " generated_tokens=" << generated.size();
+    if (use_mtp) {
+        const auto st = fast->spec_stats();
+        const double acc_pct = st.drafted ? (100.0 * static_cast<double>(st.accepted) / st.drafted) : 0.0;
+        const double tok_per_cyc = st.cycles ? (static_cast<double>(st.emitted) / st.cycles) : 0.0;
+        std::cerr << " spec_k=" << spec_k << " spec_accept=" << acc_pct << "% tok_per_cyc=" << std::setprecision(2)
+                  << tok_per_cyc;
+    }
+    std::cerr << '\n';
 }
 
 } // namespace

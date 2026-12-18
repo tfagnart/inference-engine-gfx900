@@ -9,6 +9,7 @@
 #include "chat.hpp"
 #include "gguf.hpp"
 #include "hip_experts.hpp"
+#include "hip_fast.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
 
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
@@ -56,13 +58,18 @@ std::string dump_json(const json& value) {
 }
 
 constexpr std::string_view usage =
-    "Usage: gfx900-server [--models DIR] [--port N] [--hip]\n"
+    "Usage: gfx900-server [--models DIR] [--port N] [--hip] [--exact] [--spec N]\n"
     "\n"
     "  --models DIR   models directory (default: models)\n"
     "  --port N       TCP port on 127.0.0.1 (default: 8080)\n"
-    "  --hip          run the IQ3_XXS expert projections and the Q6_K output head on the\n"
-    "                 gfx900 GPU (build with -DGFX900_ROCM_SDK; CPU-only builds reject\n"
-    "                 the flag)\n";
+    "  --hip          run on the gfx900 GPU (fast mode by default; build with\n"
+    "                 -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
+    "  --exact        with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
+    "  --spec N       MTP speculative draft length 0..4 (default: 1 with --hip)\n";
+
+double milliseconds(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
 
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -77,6 +84,8 @@ struct Options {
     std::filesystem::path models_dir = "models";
     int port = 8080;
     bool hip = false;
+    bool exact = false;
+    int spec = -1;
 };
 
 Options parse(int argc, char** argv) {
@@ -99,6 +108,16 @@ Options parse(int argc, char** argv) {
             options.port = port;
         } else if (arg == "--hip") {
             options.hip = true;
+        } else if (arg == "--exact") {
+            options.exact = true;
+        } else if (arg == "--spec") {
+            const auto text = value();
+            int spec = -1;
+            const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), spec);
+            if (error != std::errc() || last != text.data() + text.size() || spec < 0 || spec > 4) {
+                throw UsageError("--spec must be an integer in 0..4");
+            }
+            options.spec = spec;
         } else {
             throw UsageError("unknown option " + std::string(arg));
         }
@@ -143,6 +162,14 @@ struct StreamState {
     std::unique_ptr<GreedyGenerator> generator;
     std::string pending;
     std::size_t completion_tokens = 0;
+    int spec_k = 0;
+    bool use_mtp = false;
+    double decode_ms = 0.0;
+    std::size_t decode_steps = 0;
+    std::vector<std::uint32_t> queued;
+    std::size_t q_pos = 0;
+    std::uint32_t next_tok = 0;
+    bool done_eog = false;
 };
 
 struct ChatParams {
@@ -163,14 +190,24 @@ bool serve(const Options& options) {
     const auto context = std::min(*model_context, server_context);
 
     std::unique_ptr<gfx900::HipExperts> hip;
-    if (options.hip) {
+    std::unique_ptr<gfx900::HipFastContext> fast_ctx;
+    if (options.hip && options.exact) {
         hip = std::make_unique<gfx900::HipExperts>();
+    } else if (options.hip) {
+        fast_ctx = std::make_unique<gfx900::HipFastContext>(weights);
     }
 
+    const auto make_model = [&]() {
+        return fast_ctx ? std::make_unique<TextModel>(weights, shard, fast_ctx.get())
+                        : std::make_unique<TextModel>(weights, shard, hip.get());
+    };
+
+    const int spec_k = (options.spec >= 0) ? options.spec : ((options.hip && !options.exact) ? 1 : 0);
+
     // Preload before listening: one TextModel validates and uploads the HIP weights.
-    // Per-request models reuse the resident tensors through the same HipExperts.
+    // Per-request models reuse the resident tensors through the same backend.
     {
-        const TextModel preload(weights, shard, hip.get());
+        const auto preload = make_model();
         if (hip) {
             std::cerr << "hip_resident_bytes=" << hip->resident_bytes()
                       << " hip_resident_tensors=" << hip->resident_tensors() << '\n';
@@ -251,19 +288,63 @@ bool serve(const Options& options) {
                               const httplib::Request& req, httplib::Response& res) {
         const auto alive = [&] { return !req.is_connection_closed(); };
         if (!alive()) return;
-        TextModel model(weights, shard, hip.get());
-        GreedyGenerator generator(model, eog);
+        auto model = make_model();
+        GreedyGenerator generator(*model, eog);
+        auto* fast = model->fast_state();
+        const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp());
+        if (use_mtp) fast->set_mtp_enabled(true);
         std::uint32_t candidate = generator.prefill(prompt, {}, 0, 0, alive);
         std::vector<std::uint32_t> generated;
-        while (!generator.is_eog(candidate)) {
-            generated.push_back(candidate);
-            if (generated.size() == params.limit) break;
-            if (!alive()) return;
-            candidate = generator.next();
+        double decode_ms = 0.0;
+        std::size_t decode_steps = 0;
+        if (use_mtp) {
+            while (!generator.is_eog(candidate)) {
+                generated.push_back(candidate);
+                if (generated.size() == params.limit) break;
+                if (!alive()) return;
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto batch = fast->step_spec(candidate, spec_k);
+                decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
+                ++decode_steps;
+                bool stop = false;
+                for (std::size_t j = 0; j + 1 < batch.size(); ++j) {
+                    if (generator.is_eog(batch[j]) || generated.size() == params.limit) {
+                        stop = true;
+                        break;
+                    }
+                    generated.push_back(batch[j]);
+                    if (generated.size() == params.limit) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if (stop) break;
+                candidate = batch.back();
+            }
+            const auto st = fast->spec_stats();
+            const double acc = st.drafted ? (100.0 * static_cast<double>(st.accepted) / st.drafted) : 0.0;
+            const double tpc = st.cycles ? (static_cast<double>(st.emitted) / st.cycles) : 0.0;
+            std::cerr << std::fixed << std::setprecision(1)
+                      << "image_ms=0.0 text_tokens=" << prompt.text_tokens
+                      << " prefill_ms=" << generator.prefill_ms()
+                      << " decode_ms=" << decode_ms << " decode_steps=" << decode_steps
+                      << " generated_tokens=" << generated.size()
+                      << " spec_k=" << spec_k << " spec_accept=" << acc << "%"
+                      << std::setprecision(2) << " tok_per_cyc=" << tpc << '\n';
+        } else {
+            while (!generator.is_eog(candidate)) {
+                generated.push_back(candidate);
+                if (generated.size() == params.limit) break;
+                if (!alive()) return;
+                candidate = generator.next();
+            }
+            std::cerr << std::fixed << std::setprecision(1)
+                      << "image_ms=0.0 text_tokens=" << prompt.text_tokens
+                      << " prefill_ms=" << generator.prefill_ms()
+                      << " decode_ms=" << generator.decode_ms()
+                      << " decode_steps=" << generator.decode_steps()
+                      << " generated_tokens=" << generated.size() << '\n';
         }
-        std::cerr << std::fixed << std::setprecision(1)
-                  << "image_ms=0.0 text_tokens=" << prompt.text_tokens << " prefill_ms=" << generator.prefill_ms()
-                  << " decode_ms=" << generator.decode_ms() << " decode_steps=" << generator.decode_steps() << '\n';
         const json response = {
             {"id", id},
             {"object", "chat.completion"},
@@ -288,8 +369,12 @@ bool serve(const Options& options) {
         state->created = std::time(nullptr);
         state->prompt = prompt;
         state->limit = params.limit;
-        state->model = std::make_unique<TextModel>(weights, shard, hip.get());
+        state->model = make_model();
         state->generator = std::make_unique<GreedyGenerator>(*state->model, eog);
+        auto* fast = state->model->fast_state();
+        state->spec_k = spec_k;
+        state->use_mtp = (spec_k > 0 && fast && fast->has_mtp());
+        if (state->use_mtp) fast->set_mtp_enabled(true);
 
         const auto finish = [](StreamState& state, httplib::DataSink& sink, const char* reason) {
             // A character split across tokens ends here; replace sanitizes the tail.
@@ -305,8 +390,11 @@ bool serve(const Options& options) {
             std::cerr << std::fixed << std::setprecision(1)
                       << "image_ms=0.0 text_tokens=" << state.prompt.text_tokens
                       << " prefill_ms=" << state.generator->prefill_ms()
-                      << " decode_ms=" << state.generator->decode_ms()
-                      << " decode_steps=" << state.generator->decode_steps() << '\n';
+                      << " decode_ms=" << (state.use_mtp ? state.decode_ms : state.generator->decode_ms())
+                      << " decode_steps=" << (state.use_mtp ? state.decode_steps : state.generator->decode_steps())
+                      << " generated_tokens=" << state.completion_tokens;
+            if (state.use_mtp) std::cerr << " spec_k=" << state.spec_k;
+            std::cerr << '\n';
             sink.done();
             return true;
         };
@@ -320,14 +408,34 @@ bool serve(const Options& options) {
                 // The provider runs outside the handler's try/catch; an exception
                 // here would escape into the worker thread, so abort the stream.
                 try {
-                    if (state->completion_tokens == state->limit) {
-                        return finish(*state, sink, "length");
+                    if (state->completion_tokens == state->limit || state->done_eog) {
+                        return finish(*state, sink, state->done_eog ? "stop" : "length");
                     }
                     const bool first = state->completion_tokens == 0;
-                    const auto candidate = first
-                        ? state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable)
-                        : state->generator->next();
+                    std::uint32_t candidate = 0;
+                    if (state->use_mtp) {
+                        if (first) {
+                            candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                            state->next_tok = candidate;
+                        } else {
+                            if (state->q_pos >= state->queued.size()) {
+                                auto* fast = state->model->fast_state();
+                                const auto t0 = std::chrono::steady_clock::now();
+                                state->queued = fast->step_spec(state->next_tok, state->spec_k);
+                                state->decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
+                                ++state->decode_steps;
+                                state->q_pos = 0;
+                                state->next_tok = state->queued.back();
+                            }
+                            candidate = state->queued[state->q_pos++];
+                        }
+                    } else {
+                        candidate = first
+                            ? state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable)
+                            : state->generator->next();
+                    }
                     if (state->generator->is_eog(candidate)) {
+                        state->done_eog = true;
                         return finish(*state, sink, "stop");
                     }
                     const std::array<std::uint32_t, 1> token{candidate};
