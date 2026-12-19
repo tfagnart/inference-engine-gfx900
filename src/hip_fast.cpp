@@ -186,7 +186,7 @@ struct HipFastContext::Impl {
         AliasedBuf qg, qkv, hidden, aq, kvi, qvec, ctx, exp_hid, exp_gate_tmp, exp_out, plekey, pleval;
         DevBuf iq_tiles, iq_pair_tok, iq_pair_wts, iq_tok_pairs, iq_tok_wts, iq_tok_cnt, iq_num_tiles, iq_gmeta,
             iq_batch_ptrs, meta, mtp_meta, all_chosen;
-        DevBuf spec_logits, spec_toks, spec_prob, mtp_eh_in, mtp_h_chunk;
+        DevBuf spec_logits, spec_toks, spec_prob, argmax_tmp, mtp_eh_in, mtp_h_chunk;
         DevBuf dn_state_snap, dn_hist_snap, ple_hist_snap, qsa_tail_snap, mtp_tail_snap;
         HostBuf h_emb, h_ngram, h_chosen, h_wts, h_scores, h_map, h_n_sels, h_spill;
         HostBuf h_tiles, h_pair_tok, h_pair_wts, h_tok_pairs, h_tok_wts, h_tok_cnt, h_gmeta, h_batch_ptrs, h_meta,
@@ -621,6 +621,7 @@ HipFastContext::Impl::Impl(const GgufFile& w) {
         s.spec_logits = f(static_cast<std::size_t>(max_spec + 1) * kVocab);
         s.spec_toks = DevBuf(static_cast<std::size_t>(max_spec + 1) * sizeof(std::uint32_t));
         s.spec_prob = DevBuf(sizeof(float));
+        s.argmax_tmp = DevBuf(static_cast<std::size_t>(max_spec + 1) * 64 * (sizeof(float) + sizeof(std::uint32_t)));
         s.mtp_eh_in = f(4ull * 128 * 4096);
         s.mtp_h_chunk = f(128ull * kTotal);
         s.dn_state_snap = DevBuf(static_cast<std::size_t>(max_spec) * 30 * 32 * 128 * 128 * 2);
@@ -1975,7 +1976,8 @@ struct HipFastState::Impl {
         K(launch_gemv(c.head_hc.up.view, S.low.get<float>(), 256, S.gate.get<float>(), kTotal, n, 256, kTotal, st));
         K(launch_hc_mix(S.nrm.get<float>(), S.gate.get<float>(), S.in.get<float>(), n, st));
         K(launch_gemv(c.head_out.view, S.in.get<float>(), kW, S.spec_logits.get<float>(), kVocab, n, kW, kVocab, st));
-        K(launch_argmax_batch(S.spec_logits.get<float>(), kVocab, kVocab, n, S.spec_toks.get<std::uint32_t>(), st));
+        K(launch_argmax_batch(S.spec_logits.get<float>(), kVocab, kVocab, n, S.spec_toks.get<std::uint32_t>(), st,
+                              S.argmax_tmp.get()));
         K(hipMemcpyAsync(S.h_spec_toks.get(), S.spec_toks.get(), static_cast<std::size_t>(n) * sizeof(std::uint32_t),
                          hipMemcpyDeviceToHost, st));
         K(hipMemcpyAsync(S.h_all_chosen.get(), S.all_chosen.get(),
@@ -2118,7 +2120,8 @@ struct HipFastState::Impl {
         K(launch_gemv(c.head_hc.up.view, S.low.get<float>(), 256, S.gate.get<float>(), kTotal, n, 256, kTotal, st));
         K(launch_hc_mix(S.nrm.get<float>(), S.gate.get<float>(), S.in.get<float>(), n, st));
         K(launch_gemv(c.head_out.view, S.in.get<float>(), kW, S.spec_logits.get<float>(), kVocab, n, kW, kVocab, st));
-        K(launch_argmax_batch(S.spec_logits.get<float>(), kVocab, kVocab, n, S.spec_toks.get<std::uint32_t>(), st));
+        K(launch_argmax_batch(S.spec_logits.get<float>(), kVocab, kVocab, n, S.spec_toks.get<std::uint32_t>(), st,
+                              S.argmax_tmp.get()));
         K(hipMemcpyAsync(out_targets_h, S.spec_toks.get(), static_cast<std::size_t>(n) * sizeof(std::uint32_t),
                          hipMemcpyDeviceToHost, st));
         K(hipMemcpyAsync(S.h_all_chosen.get(), S.all_chosen.get(),

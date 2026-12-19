@@ -686,27 +686,20 @@ __global__ __launch_bounds__(256) void k_qsa_attend_dyn(const float* q, const fl
 __global__ __launch_bounds__(64) void k_route_top8(const float* logits, size_t stride, std::int32_t* chosen,
                                                      float* weights) {
     const int t = blockIdx.x, i = threadIdx.x;
-    const float4 v4 = reinterpret_cast<const float4*>(logits + static_cast<size_t>(t) * stride)[i];
-    const float x0 = v4.x, x1 = v4.y, x2 = v4.z, x3 = v4.w;
-    float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
-#pragma unroll
-    for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
-    const float e0 = expf(x0 - mx), e1 = expf(x1 - mx), e2 = expf(x2 - mx), e3 = expf(x3 - mx);
-    float total = e0 + e1 + e2 + e3;
-#pragma unroll
-    for (int off = 32; off > 0; off >>= 1) total += __shfl_xor(total, off, 64);
-    const float inv = 1.0f / total;
-    float p0 = e0 * inv, p1 = e1 * inv, p2 = e2 * inv, p3 = e3 * inv;
-    const int base = i << 2;
-    float sum_sel = 0.0f;
-    float my_sel = 0.0f;
+    const float* row = logits + static_cast<size_t>(t) * stride;
+    float x0 = row[i];
+    float x1 = row[i + 64];
+    float x2 = row[i + 128];
+    float x3 = row[i + 192];
+    float mx = 0.0f;
+    float my_logit = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        float lv = p0;
-        int li = base;
-        if (p1 > lv) { lv = p1; li = base + 1; }
-        if (p2 > lv) { lv = p2; li = base + 2; }
-        if (p3 > lv) { lv = p3; li = base + 3; }
+        float lv = x0;
+        int li = i;
+        if (x1 > lv) { lv = x1; li = i + 64; }
+        if (x2 > lv) { lv = x2; li = i + 128; }
+        if (x3 > lv) { lv = x3; li = i + 192; }
 #pragma unroll
         for (int off = 32; off > 0; off >>= 1) {
             const float ov = __shfl_xor(lv, off, 64);
@@ -716,18 +709,24 @@ __global__ __launch_bounds__(64) void k_route_top8(const float* logits, size_t s
                 li = oi;
             }
         }
-        if ((li >> 2) == i) {
-            const int sub = li & 3;
-            if (sub == 0) p0 = -1.0f;
-            else if (sub == 1) p1 = -1.0f;
-            else if (sub == 2) p2 = -1.0f;
-            else p3 = -1.0f;
+        if ((li & 63) == i) {
+            const int grp = li >> 6;
+            if (grp == 0) x0 = -INFINITY;
+            else if (grp == 1) x1 = -INFINITY;
+            else if (grp == 2) x2 = -INFINITY;
+            else x3 = -INFINITY;
         }
+        if (k == 0) mx = lv;
         if (i == 0) chosen[t * 8 + k] = li;
-        if (i == k) my_sel = lv;
-        sum_sel += lv;
+        if (i == k) my_logit = lv;
     }
-    if (i < 8) weights[t * 8 + i] = my_sel / fmaxf(sum_sel, 6.103515625e-05f);
+    if (i < 8) {
+        const float e = expf(my_logit - mx);
+        float sum_e = e;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) sum_e += __shfl_xor(sum_e, off, 8);
+        weights[t * 8 + i] = e / fmaxf(sum_e, 6.103515625e-05f);
+    }
 }
 
 __global__ __launch_bounds__(256) void k_silu_mul(const float* gu, size_t stride, float* out, size_t n) {
@@ -1444,11 +1443,85 @@ __global__ __launch_bounds__(256) void k_mtp_eh_prep(const float* emb, const flo
     }
 }
 
+__global__ __launch_bounds__(256) void k_argmax_batch_s1(const float* logits, size_t stride, size_t n4,
+                                                          float* tmp_vals, std::uint32_t* tmp_idxs) {
+    __shared__ float sv[4];
+    __shared__ std::uint32_t si[4];
+    const int t = blockIdx.y;
+    const float4* row4 = reinterpret_cast<const float4*>(logits + static_cast<size_t>(t) * stride);
+    float best = -INFINITY;
+    std::uint32_t bi = 0xffffffffu;
+    const size_t start4 = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t step4 = 64u * 256u;
+    for (size_t i4 = start4; i4 < n4; i4 += step4) {
+        const float4 v4 = row4[i4];
+        const std::uint32_t b = static_cast<std::uint32_t>(i4 << 2);
+        if (v4.x > best || (v4.x == best && b < bi)) { best = v4.x; bi = b; }
+        if (v4.y > best || (v4.y == best && b + 1 < bi)) { best = v4.y; bi = b + 1; }
+        if (v4.z > best || (v4.z == best && b + 2 < bi)) { best = v4.z; bi = b + 2; }
+        if (v4.w > best || (v4.w == best && b + 3 < bi)) { best = v4.w; bi = b + 3; }
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best, off, 64);
+        const std::uint32_t oi = __shfl_xor(bi, off, 64);
+        if (ov > best || (ov == best && oi < bi)) {
+            best = ov;
+            bi = oi;
+        }
+    }
+    if ((threadIdx.x & 63) == 0) {
+        sv[threadIdx.x >> 6] = best;
+        si[threadIdx.x >> 6] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float b = sv[0];
+        std::uint32_t idx = si[0];
+        for (int w = 1; w < 4; ++w) {
+            if (sv[w] > b || (sv[w] == b && si[w] < idx)) {
+                b = sv[w];
+                idx = si[w];
+            }
+        }
+        tmp_vals[t * 64 + blockIdx.x] = b;
+        tmp_idxs[t * 64 + blockIdx.x] = idx;
+    }
+}
+
+__global__ __launch_bounds__(64) void k_argmax_batch_s2(const float* tmp_vals, const std::uint32_t* tmp_idxs,
+                                                         std::uint32_t* out) {
+    const int t = blockIdx.x;
+    const int i = threadIdx.x;
+    float best = tmp_vals[t * 64 + i];
+    std::uint32_t bi = tmp_idxs[t * 64 + i];
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best, off, 64);
+        const std::uint32_t oi = __shfl_xor(bi, off, 64);
+        if (ov > best || (ov == best && oi < bi)) {
+            best = ov;
+            bi = oi;
+        }
+    }
+    if (i == 0) out[t] = bi;
+}
+
 } // namespace
 
 hipError_t launch_argmax_batch(const float* logits, std::size_t stride, std::size_t n, int tokens, std::uint32_t* out,
-                               hipStream_t s) {
+                               hipStream_t s, void* tmp) {
     if (tokens <= 0) return hipSuccess;
+    if (tmp != nullptr && (n & 3) == 0 && (stride & 3) == 0 && n >= 16384) {
+        float* tmp_vals = static_cast<float*>(tmp);
+        std::uint32_t* tmp_idxs = reinterpret_cast<std::uint32_t*>(tmp_vals + static_cast<std::size_t>(tokens) * 64);
+        hipLaunchKernelGGL(k_argmax_batch_s1, dim3(64, tokens), dim3(256), 0, s, logits, stride, n >> 2, tmp_vals,
+                           tmp_idxs);
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) return e;
+        hipLaunchKernelGGL(k_argmax_batch_s2, dim3(tokens), dim3(64), 0, s, tmp_vals, tmp_idxs, out);
+        return hipGetLastError();
+    }
     hipLaunchKernelGGL(k_argmax_batch, dim3(tokens), dim3(1024), 0, s, logits, stride, n, out);
     return hipGetLastError();
 }

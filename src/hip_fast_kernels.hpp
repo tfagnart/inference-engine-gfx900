@@ -137,7 +137,7 @@ hipError_t launch_argmax(const float* logits, std::size_t n, std::uint32_t* out,
 hipError_t launch_argmax_prob(const float* logits, std::size_t n, std::uint32_t* out_idx, float* out_prob,
                               hipStream_t s);
 hipError_t launch_argmax_batch(const float* logits, std::size_t stride, std::size_t n, int tokens, std::uint32_t* out,
-                               hipStream_t s);
+                               hipStream_t s, void* tmp = nullptr);
 
 // ---- MTP (blk.40) ----
 struct Q4kTile {
