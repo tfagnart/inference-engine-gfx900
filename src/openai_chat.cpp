@@ -553,7 +553,7 @@ OpenAiChatRequest parse_openai_chat_request(const nlohmann::json& request, std::
     return req;
 }
 
-ChatPrompt encode_qwen4_chat(const Tokenizer& tokenizer, const OpenAiChatRequest& req) {
+ChatPrompt encode_qwen4_chat(const PromptEncoder& tokenizer, const OpenAiChatRequest& req) {
     const std::uint32_t tok_im_start = tokenizer.control("<|im_start|>");
     const std::uint32_t tok_im_end = tokenizer.control("<|im_end|>");
     const std::uint32_t tok_think_start = tokenizer.control("<think>");
