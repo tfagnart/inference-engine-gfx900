@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,9 +23,16 @@ struct ToolCallInput {
     nlohmann::json arguments = nlohmann::json::object();
 };
 
+// One ordered content part of a message: text or one validated image.
+struct MessagePart {
+    std::string text;
+    std::optional<ImageRef> image;
+};
+
 struct ChatMessage {
     std::string role; // "system", "user", "assistant", "tool"
-    std::string content;
+    std::string content; // concatenated text content (compatibility)
+    std::vector<MessagePart> parts; // ordered text and image parts
     std::string reasoning;
     std::string tool_call_id;
     std::vector<ToolCallInput> tool_calls;
@@ -45,6 +53,17 @@ struct OpenAiChatRequest {
     bool stream = false;
     bool include_usage = false;
     std::vector<std::string> stop;
+
+    std::size_t image_count() const {
+        std::size_t count = 0;
+        for (const auto& msg : messages) {
+            for (const auto& part : msg.parts) {
+                if (part.image.has_value()) ++count;
+            }
+        }
+        return count;
+    }
+    bool has_images() const { return image_count() > 0; }
 };
 
 struct ParsedToolCall {
@@ -64,6 +83,13 @@ std::string dump_json_safe(const nlohmann::json& value);
 OpenAiChatRequest parse_openai_chat_request(const nlohmann::json& request, std::string_view expected_model,
                                             std::size_t default_max_tokens, std::size_t max_allowed_tokens);
 
+// Tokenizer hooks so the template assembly can be tested without a GGUF.
+struct PromptEncoder {
+    std::function<std::vector<std::uint32_t>(std::string_view)> encode;
+    std::function<std::uint32_t(std::string_view)> control;
+};
+
+ChatPrompt encode_qwen4_chat(const PromptEncoder& encoder, const OpenAiChatRequest& req);
 ChatPrompt encode_qwen4_chat(const Tokenizer& tokenizer, const OpenAiChatRequest& req);
 
 std::optional<ParsedToolCall> parse_qwen4_tool_call(std::string_view raw, const ToolSchemaMap& schemas,

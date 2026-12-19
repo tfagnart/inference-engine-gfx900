@@ -1,10 +1,11 @@
-// gfx900-server: OpenAI-compatible text endpoint for Qwen4-35B-A3B GSQ-RCO IQ3_XXS.
-// GET /v1/models and POST /v1/chat/completions on 127.0.0.1 only. One user text
-// message per request, greedy decoding identical to gfx900-generate; images are
-// rejected with 400 and the vision path stays in the CLI. The GGUFs, the tokenizer
-// and the resident HIP experts outlive every request; each request builds a fresh
-// TextModel, and HipExperts deduplicates registration by tensor pointer, so nothing
-// reloads. A single worker thread serves one request at a time.
+// gfx900-server: OpenAI-compatible multimodal endpoint for Qwen4-35B-A3B GSQ-RCO IQ3_XXS.
+// GET /v1/models and POST /v1/chat/completions on 127.0.0.1 only. Chat messages can
+// carry data-URI images in ordered content parts; the CPU vision service projects them
+// (with an in-RAM LRU cache) and the prompt prefills text and image segments. Greedy
+// decoding matches gfx900-generate. The GGUFs, tokenizer, projector and resident HIP
+// experts outlive every request; each request builds a fresh TextModel, and HipExperts
+// deduplicates registration by tensor pointer, so nothing reloads. One request runs
+// at a time.
 
 #include "chat.hpp"
 #include "gguf.hpp"
@@ -15,6 +16,7 @@
 #include "openai_chat.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
+#include "vision_service.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -54,6 +56,7 @@ using json = nlohmann::json;
 constexpr std::string_view weights_name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
 constexpr std::string_view ngram_name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf";
 constexpr std::string_view model_id = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
+constexpr std::string_view projector_name = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
 constexpr std::size_t default_tokens = 16384;
 constexpr std::size_t max_tokens = 131072;
@@ -67,10 +70,11 @@ std::string dump_json(const json& value) {
 }
 
 constexpr std::string_view usage =
-    "Usage: gfx900-server [--models DIR] [--host ADDR] [--port N] [--hip] [--exact] [--spec N]\n"
+    "Usage: gfx900-server [--models DIR] [--projector FILE] [--host ADDR] [--port N] [--hip] [--exact] [--spec N]\n"
     "                     [--metrics-log FILE] [--monitor-dir DIR]\n"
     "\n"
     "  --models DIR       models directory (default: models)\n"
+    "  --projector FILE   vision projector GGUF (default: DIR/mmproj-Qwen4-35B-A3B-Q8_0.gguf)\n"
     "  --host ADDR        bind address (default: 127.0.0.1)\n"
     "  --port N           TCP port (default: 8080)\n"
     "  --hip              run on the gfx900 GPU (fast mode by default; build with\n"
@@ -132,6 +136,7 @@ struct InvalidRequest : std::runtime_error {
 
 struct Options {
     std::filesystem::path models_dir = "models";
+    std::optional<std::filesystem::path> projector;
     std::string host = "127.0.0.1";
     int port = 8080;
     bool hip = false;
@@ -152,6 +157,8 @@ Options parse(int argc, char** argv) {
         };
         if (arg == "--models") {
             options.models_dir = value();
+        } else if (arg == "--projector") {
+            options.projector = std::filesystem::path(value());
         } else if (arg == "--host") {
             options.host = std::string(value());
         } else if (arg == "--port") {
@@ -206,6 +213,9 @@ struct StreamState {
     bool sent_role = false;
     std::size_t emitted_tool_calls = 0;
     std::string content_tail;
+    std::size_t prompt_tokens = 0;
+    std::vector<std::shared_ptr<const gfx900::ProjectedImage>> images;
+    double image_ms = 0.0;
     std::size_t completion_tokens = 0;
     int spec_k = 0;
     bool use_mtp = false;
@@ -247,6 +257,19 @@ bool serve(const Options& options) {
         return fast_ctx ? std::make_unique<TextModel>(weights, shard, fast_ctx.get())
                         : std::make_unique<TextModel>(weights, shard, hip.get());
     };
+
+    // Vision projector: auto-detected in the models directory or given by --projector.
+    // Runs on CPU so the resident text experts keep all their VRAM.
+    const auto projector_path = options.projector.value_or(options.models_dir / std::string(projector_name));
+    std::unique_ptr<gfx900::VisionService> vision;
+    if (std::filesystem::exists(projector_path)) {
+        vision = std::make_unique<gfx900::VisionService>(projector_path);
+        std::cerr << "vision: enabled (cpu)\n";
+    } else if (options.projector) {
+        throw std::runtime_error("projector not found: " + projector_path.string());
+    } else {
+        std::cerr << "vision: disabled (no projector)\n";
+    }
 
     const int spec_k = (options.spec >= 0) ? options.spec : ((options.hip && !options.exact) ? 1 : 0);
     const float spec_min_p = (options.spec_min_p >= 0.0f) ? options.spec_min_p : (spec_k >= 2 ? 0.50f : 0.0f);
@@ -425,6 +448,26 @@ bool serve(const Options& options) {
         return 0;
     };
 
+    struct ResolvedImages {
+        std::vector<std::shared_ptr<const gfx900::ProjectedImage>> images;
+        std::size_t image_tokens = 0;
+        double image_ms = 0.0;
+    };
+    const auto resolve_images = [&](const ChatPrompt& prompt, const std::function<bool()>& alive) {
+        ResolvedImages resolved;
+        for (const auto& segment : prompt.segments) {
+            if (!segment.is_image()) continue;
+            if (alive && !alive()) throw std::runtime_error("request cancelled");
+            const auto t0 = std::chrono::steady_clock::now();
+            bool cache_hit = false;
+            auto projected = vision->project(*segment.image, &cache_hit);
+            resolved.image_ms += milliseconds(t0, std::chrono::steady_clock::now());
+            resolved.image_tokens += projected->nx * projected->ny;
+            resolved.images.push_back(std::move(projected));
+        }
+        return resolved;
+    };
+
     const auto complete = [&](const std::string& id, const ChatPrompt& prompt,
                               const gfx900::OpenAiChatRequest& req_obj, std::size_t limit,
                               const httplib::Request& req, httplib::Response& res) {
@@ -432,19 +475,33 @@ bool serve(const Options& options) {
         if (!alive()) return;
         std::unique_lock<std::mutex> lock(inference_mutex);
         if (!alive()) return;
+        const auto resolved = resolve_images(prompt, alive);
+        const std::size_t prompt_tokens = prompt.text_tokens + resolved.image_tokens;
+        if (prompt_tokens >= context) {
+            throw InvalidRequest("prompt exceeds the " + std::to_string(context) + " token context");
+        }
+        if (prompt_tokens + limit > context) {
+            if (!req_obj.max_tokens_explicit) {
+                limit = static_cast<std::size_t>(context - prompt_tokens);
+            } else {
+                throw InvalidRequest("prompt plus max_tokens exceeds the " + std::to_string(context) +
+                                     " token context");
+            }
+        }
+        const bool has_images = !state->images.empty();
         auto model = make_model();
         GreedyGenerator generator(*model, eog);
         auto* fast = model->fast_state();
-        const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp());
+        const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp() && !has_images);
         if (use_mtp) fast->set_mtp_enabled(true);
         gfx900::Monitor::RequestGuard guard(
-            monitor, id, prompt.text_tokens, limit, false, use_mtp ? spec_k : 0, get_cache_snap());
+            monitor, id, prompt_tokens, limit, false, use_mtp ? spec_k : 0, get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
         }
         std::uint32_t candidate = 0;
         try {
-            candidate = generator.prefill(prompt, {}, 0, 0, alive);
+            candidate = generator.prefill_resolved(prompt, resolved.images, alive);
         } catch (const std::exception& error) {
             if (!alive()) return; // destructor records aborted
             guard.fail(error.what(), {}, get_cache_snap());
@@ -531,7 +588,8 @@ bool serve(const Options& options) {
             const double acc = st.drafted ? (100.0 * static_cast<double>(st.accepted) / st.drafted) : 0.0;
             const double tpc = st.cycles ? (static_cast<double>(st.emitted) / st.cycles) : 0.0;
             std::cerr << std::fixed << std::setprecision(1)
-                      << "image_ms=0.0 text_tokens=" << prompt.text_tokens
+                      << "image_ms=" << resolved.image_ms << " image_tokens=" << resolved.image_tokens
+                      << " text_tokens=" << prompt.text_tokens
                       << " prefill_ms=" << generator.prefill_ms()
                       << " decode_ms=" << decode_ms << " decode_steps=" << decode_steps
                       << " generated_tokens=" << generated_count
@@ -556,7 +614,8 @@ bool serve(const Options& options) {
             }
             append_event_text(parser.finish(), reasoning_content, content, tool_calls);
             std::cerr << std::fixed << std::setprecision(1)
-                      << "image_ms=0.0 text_tokens=" << prompt.text_tokens
+                      << "image_ms=" << resolved.image_ms << " image_tokens=" << resolved.image_tokens
+                      << " text_tokens=" << prompt.text_tokens
                       << " prefill_ms=" << generator.prefill_ms()
                       << " decode_ms=" << generator.decode_ms()
                       << " decode_steps=" << generator.decode_steps()
@@ -595,9 +654,9 @@ bool serve(const Options& options) {
                 {"message", std::move(message)},
                 {"finish_reason", finish_reason},
                 {"logprobs", json()}}})},
-            {"usage", {{"prompt_tokens", prompt.text_tokens},
+            {"usage", {{"prompt_tokens", prompt_tokens},
                        {"completion_tokens", generated_count},
-                       {"total_tokens", prompt.text_tokens + generated_count}}},
+                       {"total_tokens", prompt_tokens + generated_count}}},
         };
         set_cors(res);
         res.set_content(dump_json(response), "application/json");
@@ -607,11 +666,27 @@ bool serve(const Options& options) {
                             const gfx900::OpenAiChatRequest& req_obj, std::size_t limit, httplib::Response& res) {
         auto state = std::make_shared<StreamState>();
         state->inference_lock = std::unique_lock<std::mutex>(inference_mutex);
+        const auto resolved = resolve_images(prompt, [] { return true; });
+        const std::size_t prompt_tokens = prompt.text_tokens + resolved.image_tokens;
+        if (prompt_tokens >= context) {
+            throw InvalidRequest("prompt exceeds the " + std::to_string(context) + " token context");
+        }
+        if (prompt_tokens + limit > context) {
+            if (!req_obj.max_tokens_explicit) {
+                limit = static_cast<std::size_t>(context - prompt_tokens);
+            } else {
+                throw InvalidRequest("prompt plus max_tokens exceeds the " + std::to_string(context) +
+                                     " token context");
+            }
+        }
         state->id = id;
         state->created = std::time(nullptr);
         state->prompt = prompt;
         state->req = req_obj;
         state->limit = limit;
+        state->prompt_tokens = prompt_tokens;
+        state->images = resolved.images;
+        state->image_ms = resolved.image_ms;
         state->model = make_model();
         state->generator = std::make_unique<GreedyGenerator>(*state->model, eog);
         state->parser = std::make_unique<gfx900::Qwen4OutputParser>(

@@ -2375,7 +2375,8 @@ void HipFastState::prefill(std::span<const std::uint32_t> tokens, std::span<floa
     }
 }
 
-void HipFastState::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny, std::span<float> logits) {
+void HipFastState::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
+                              std::span<float> logits, const std::function<bool()>& alive) {
     auto& m = *impl_;
     if (!logits.empty() && logits.size() != static_cast<std::size_t>(kVocab)) {
         throw std::invalid_argument("logit span must hold the full vocabulary");
@@ -2390,15 +2391,24 @@ void HipFastState::step_image(std::span<const float> projected, std::size_t nx, 
     }
     const std::size_t base = m.position, span = std::max(nx, ny);
     if (base > 0x7fffffffu || span > 0x7fffffffu - base) throw std::invalid_argument("compact image positions exceed int32");
+    std::vector<RopePosition> ropes(rows);
     for (std::size_t i = 0; i < rows; ++i) {
-        const RopePosition rp{static_cast<std::int32_t>(base), static_cast<std::int32_t>(base + i / nx),
-                              static_cast<std::int32_t>(base + i % nx), 0};
-        const std::uint32_t tok[1] = {static_cast<std::uint32_t>(kImageToken)};
-        m.process(std::span<const std::uint32_t>(tok, 1), projected.data() + i * kW, &rp, {});
+        ropes[i] = {static_cast<std::int32_t>(base), static_cast<std::int32_t>(base + i / nx),
+                    static_cast<std::int32_t>(base + i % nx), 0};
+    }
+    int last_n = 0;
+    for (std::size_t offset = 0; offset < rows; offset += static_cast<std::size_t>(kChunk)) {
+        const int n = static_cast<int>(std::min<std::size_t>(rows - offset, static_cast<std::size_t>(kChunk)));
+        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
+        const std::vector<std::uint32_t> toks(static_cast<std::size_t>(n), static_cast<std::uint32_t>(kImageToken));
+        m.process(std::span<const std::uint32_t>(toks.data(), toks.size()), projected.data() + offset * kW,
+                  ropes.data() + offset, alive);
+        if (m.prefill_progress) m.prefill_progress(static_cast<std::size_t>(n));
+        last_n = n;
     }
     m.position = base + span;
     m.multimodal = true;
-    if (!logits.empty()) m.head(1, logits);
+    if (!logits.empty()) m.head(last_n, logits);
 }
 
 std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, int spec_k, float min_p) {
@@ -2600,7 +2610,8 @@ void HipFastState::step(std::uint32_t, std::span<float>) { throw std::runtime_er
 void HipFastState::prefill(std::span<const std::uint32_t>, std::span<float>, const std::function<bool()>&) {
     throw std::runtime_error("this build has no HIP runtime");
 }
-void HipFastState::step_image(std::span<const float>, std::size_t, std::size_t, std::span<float>) {
+void HipFastState::step_image(std::span<const float>, std::size_t, std::size_t, std::span<float>,
+                              const std::function<bool()>&) {
     throw std::runtime_error("this build has no HIP runtime");
 }
 

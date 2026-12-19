@@ -69,15 +69,15 @@ void TextModel::prefill(std::span<const std::uint32_t> tokens, std::span<float> 
 }
 
 void TextModel::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
-                           std::span<float> logits) {
+                           std::span<float> logits, const std::function<bool()>& alive) {
     if (fast_) {
-        fast_->step_image(projected, nx, ny, logits);
+        fast_->step_image(projected, nx, ny, logits, alive);
         return;
     }
     if (!logits.empty() && logits.size() != vocab) {
         throw std::invalid_argument("logit span must hold the full vocabulary");
     }
-    const auto residual = layers_->step_image(projected, nx, ny);
+    const auto residual = layers_->step_image(projected, nx, ny, alive);
     if (!logits.empty()) {
         head_->project(head_->mix(residual), logits);
     }

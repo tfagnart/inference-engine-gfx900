@@ -39,8 +39,9 @@ public:
 
     // Feeds one row-major merged image (nx * ny rows of 2048 floats). A nonempty logits
     // span must hold vocab_size values and receives the logits for the last image row.
+    // alive, when given, cancels the image pass and throws std::runtime_error.
     void step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
-                    std::span<float> logits = {});
+                    std::span<float> logits = {}, const std::function<bool()>& alive = {});
 
     std::size_t vocab_size() const noexcept {
         return vocab;

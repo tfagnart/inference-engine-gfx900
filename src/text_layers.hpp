@@ -43,7 +43,9 @@ public:
     // Feeds one row-major merged image (nx * ny rows of model_width floats) as image-token cells
     // at compact positions [base, base + i/nx, base + i%nx, 0]; returns the last row's residual.
     // Text steps after it resume at base + max(nx, ny) with explicit IM-RoPE positions.
-    ResidualStreams step_image(std::span<const float> projected, std::size_t nx, std::size_t ny);
+    // Checks alive between image cells; discard the sequence on cancellation.
+    ResidualStreams step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
+                               const std::function<bool()>& alive = {});
 
 private:
     // One cell through every layer; rope_position only reaches sparse layers.

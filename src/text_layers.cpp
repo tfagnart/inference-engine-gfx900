@@ -192,7 +192,8 @@ void TextLayers::prefill(std::span<const std::uint32_t> tokens, std::span<Residu
     position_ += count;
 }
 
-ResidualStreams TextLayers::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny) {
+ResidualStreams TextLayers::step_image(std::span<const float> projected, std::size_t nx, std::size_t ny,
+                                       const std::function<bool()>& alive) {
     if (image_token_id_ != image_token) {
         throw std::runtime_error("unexpected Qwen4 PLE image token metadata");
     }
@@ -218,6 +219,7 @@ ResidualStreams TextLayers::step_image(std::span<const float> projected, std::si
 
     ResidualStreams residual{};
     for (std::size_t i = 0; i < rows; ++i) {
+        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
         const RopePosition rope{static_cast<std::int32_t>(base), static_cast<std::int32_t>(base + i / nx),
                                 static_cast<std::int32_t>(base + i % nx), 0};
         residual = advance(std::span<const float, model_width>(projected.data() + i * model_width, model_width),

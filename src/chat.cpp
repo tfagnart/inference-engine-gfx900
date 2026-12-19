@@ -31,29 +31,41 @@ ChatPrompt chat_prompt(const Tokenizer& tokenizer, std::string_view prompt, bool
     // Fixed single-turn profile from the GGUF's embedded Jinja template. Literal
     // chunks are encoded as-is; controls are pushed explicitly.
     ChatPrompt result;
-    result.before.push_back(tokenizer.control("<|im_start|>"));
+    std::vector<std::uint32_t> before;
+    before.push_back(tokenizer.control("<|im_start|>"));
     const auto system = tokenizer.encode("system\nReasoning effort is set to off.");
-    result.before.insert(result.before.end(), system.begin(), system.end());
-    result.before.push_back(tokenizer.control("<|im_end|>"));
+    before.insert(before.end(), system.begin(), system.end());
+    before.push_back(tokenizer.control("<|im_end|>"));
     const auto newline = tokenizer.encode("\n");
-    result.before.insert(result.before.end(), newline.begin(), newline.end());
-    result.before.push_back(tokenizer.control("<|im_start|>"));
+    before.insert(before.end(), newline.begin(), newline.end());
+    before.push_back(tokenizer.control("<|im_start|>"));
     const auto user = tokenizer.encode("user\n");
-    result.before.insert(result.before.end(), user.begin(), user.end());
+    before.insert(before.end(), user.begin(), user.end());
     if (with_image) {
-        result.before.push_back(tokenizer.control("<|vision_start|>"));
-        result.after.push_back(tokenizer.control("<|vision_end|>"));
+        before.push_back(tokenizer.control("<|vision_start|>"));
+    }
+    result.text_tokens += before.size();
+    result.segments.push_back(PromptSegment{std::move(before), std::nullopt});
+
+    if (with_image) {
+        result.segments.push_back(PromptSegment{{}, ImageRef{}});
+    }
+
+    std::vector<std::uint32_t> after;
+    if (with_image) {
+        after.push_back(tokenizer.control("<|vision_end|>"));
     }
     const auto tokens = tokenizer.encode(prompt);
-    result.after.insert(result.after.end(), tokens.begin(), tokens.end());
-    result.after.push_back(tokenizer.control("<|im_end|>"));
-    result.after.insert(result.after.end(), newline.begin(), newline.end());
-    result.after.push_back(tokenizer.control("<|im_start|>"));
+    after.insert(after.end(), tokens.begin(), tokens.end());
+    after.push_back(tokenizer.control("<|im_end|>"));
+    after.insert(after.end(), newline.begin(), newline.end());
+    after.push_back(tokenizer.control("<|im_start|>"));
     const auto assistant = tokenizer.encode("assistant\n");
-    result.after.insert(result.after.end(), assistant.begin(), assistant.end());
-    result.after.push_back(tokenizer.control("<think>"));
-    result.after.push_back(tokenizer.control("</think>"));
-    result.text_tokens = result.before.size() + result.after.size();
+    after.insert(after.end(), assistant.begin(), assistant.end());
+    after.push_back(tokenizer.control(" thinking"));
+    after.push_back(tokenizer.control("</think>"));
+    result.text_tokens += after.size();
+    result.segments.push_back(PromptSegment{std::move(after), std::nullopt});
     return result;
 }
 
@@ -74,12 +86,48 @@ std::uint32_t GreedyGenerator::prefill(const ChatPrompt& prompt, std::span<const
                                        std::function<bool()> alive) {
     logits_.resize(model_.vocab_size());
     const auto started = std::chrono::steady_clock::now();
-    model_.prefill(prompt.before, {}, alive);
-    if (!image.empty()) {
-        if (alive && !alive()) throw std::runtime_error("prefill cancelled");
-        model_.step_image(image, image_nx, image_ny);
+    bool stepped_image = false;
+    for (std::size_t i = 0; i < prompt.segments.size(); ++i) {
+        const auto& segment = prompt.segments[i];
+        const bool last = (i + 1 == prompt.segments.size());
+        const std::span<float> logits = last ? std::span<float>(logits_) : std::span<float>{};
+        if (segment.is_image()) {
+            if (image.empty()) continue; // text-only profile kept an empty image placeholder
+            if (alive && !alive()) throw std::runtime_error("prefill cancelled");
+            model_.step_image(image, image_nx, image_ny, logits, alive);
+            stepped_image = true;
+        } else {
+            model_.prefill(segment.tokens, logits, alive);
+        }
     }
-    model_.prefill(prompt.after, logits_, alive);
+    (void)stepped_image;
+    prefill_ms_ = milliseconds(started, std::chrono::steady_clock::now());
+    previous_ = greedy(logits_);
+    return previous_;
+}
+
+std::uint32_t GreedyGenerator::prefill_resolved(
+    const ChatPrompt& prompt, const std::vector<std::shared_ptr<const ProjectedImage>>& images,
+    std::function<bool()> alive) {
+    logits_.resize(model_.vocab_size());
+    const auto started = std::chrono::steady_clock::now();
+    std::size_t next_image = 0;
+    for (std::size_t i = 0; i < prompt.segments.size(); ++i) {
+        const auto& segment = prompt.segments[i];
+        const bool last = (i + 1 == prompt.segments.size());
+        const std::span<float> logits = last ? std::span<float>(logits_) : std::span<float>{};
+        if (segment.is_image()) {
+            if (next_image >= images.size() || !images[next_image]) {
+                throw std::runtime_error("missing resolved image for prompt segment");
+            }
+            if (alive && !alive()) throw std::runtime_error("prefill cancelled");
+            const auto& projected = *images[next_image++];
+            model_.step_image(projected.rows, projected.nx, projected.ny, logits, alive);
+        } else {
+            model_.prefill(segment.tokens, logits, alive);
+        }
+    }
+    if (next_image != images.size()) throw std::runtime_error("unused resolved image for prompt");
     prefill_ms_ = milliseconds(started, std::chrono::steady_clock::now());
     previous_ = greedy(logits_);
     return previous_;

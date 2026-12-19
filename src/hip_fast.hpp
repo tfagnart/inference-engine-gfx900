@@ -66,7 +66,8 @@ public:
     void step(std::uint32_t token, std::span<float> logits);
     void prefill(std::span<const std::uint32_t> tokens, std::span<float> logits,
                  const std::function<bool()>& alive);
-    void step_image(std::span<const float> projected, std::size_t nx, std::size_t ny, std::span<float> logits);
+    void step_image(std::span<const float> projected, std::size_t nx, std::size_t ny, std::span<float> logits,
+                    const std::function<bool()>& alive = {});
 
     // Debug hook: called after each layer with the last cell's 4 x 2048 residual (forces a sync).
     using LayerHook = std::function<void(int layer, std::span<const float> residual)>;

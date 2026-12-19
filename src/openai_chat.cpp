@@ -1,6 +1,7 @@
 #include "openai_chat.hpp"
 
 #include "tokenizer.hpp"
+#include "vision_decode.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -31,20 +32,109 @@ std::string strip_single_edge_newline(std::string_view sv) {
     return std::string(sv);
 }
 
-void append_encoded(const Tokenizer& tokenizer, std::vector<std::uint32_t>& out, std::string_view text) {
+void append_encoded(const PromptEncoder& tokenizer, std::vector<std::uint32_t>& out, std::string_view text) {
     if (text.empty()) return;
     const auto ids = tokenizer.encode(text);
     out.insert(out.end(), ids.begin(), ids.end());
 }
 
-std::string extract_text_content(const json& content) {
-    if (content.is_null()) return {};
-    if (content.is_string()) return content.get<std::string>();
+ImageRef make_image_ref(std::string url) {
+    ParsedDataUri parsed = parse_image_data_uri(url);
+    ImageRef ref;
+    ref.mime = std::move(parsed.mime);
+    ref.bytes = std::move(parsed.bytes);
+    ref.sha256 = sha256_hex(ref.bytes);
+    return ref;
+}
+
+std::string image_url_string(const json& field, const char* context) {
+    if (field.is_string()) return field.get<std::string>();
+    if (field.is_object()) {
+        const auto url = field.find("url");
+        if (url == field.end() || !url->is_string()) {
+            throw std::invalid_argument(std::string(context) + " object must have a string url");
+        }
+        if (const auto detail = field.find("detail"); detail != field.end() && !detail->is_null() && !detail->is_string()) {
+            throw std::invalid_argument(std::string(context) + ".detail must be a string");
+        }
+        return url->get<std::string>();
+    }
+    throw std::invalid_argument(std::string(context) + " must be a string or object with a url");
+}
+
+ImageRef parse_image_part(const json& part) {
+    const std::string type = part.at("type").get<std::string>();
+    if (type == "image_url") {
+        const auto field = part.find("image_url");
+        if (field == part.end()) throw std::invalid_argument("image_url part lacks image_url");
+        return make_image_ref(image_url_string(*field, "image_url"));
+    }
+    // type == "image": OpenAI/Anthropic/AI SDK variants
+    if (const auto source = part.find("source"); source != part.end()) {
+        if (!source->is_object()) throw std::invalid_argument("image.source must be an object");
+        const auto st = source->find("type");
+        const std::string source_type = (st != source->end() && st->is_string()) ? st->get<std::string>() : "";
+        if (source_type == "base64") {
+            const auto media = source->find("media_type");
+            const auto data = source->find("data");
+            if (media == source->end() || !media->is_string() || data == source->end() || !data->is_string()) {
+                throw std::invalid_argument("image.source base64 requires media_type and data strings");
+            }
+            return make_image_ref("data:" + media->get<std::string>() + ";base64," + data->get<std::string>());
+        }
+        if (source_type == "url") {
+            const auto url = source->find("url");
+            if (url == source->end() || !url->is_string()) throw std::invalid_argument("image.source url requires url");
+            return make_image_ref(url->get<std::string>());
+        }
+        throw std::invalid_argument("unsupported image.source type: " + source_type);
+    }
+    for (const char* key : {"image_url", "image", "url"}) {
+        if (const auto field = part.find(key); field != part.end()) {
+            return make_image_ref(image_url_string(*field, key));
+        }
+    }
+    if (const auto data = part.find("data"); data != part.end() && data->is_string()) {
+        std::string payload = data->get<std::string>();
+        if (payload.starts_with("data:")) return make_image_ref(std::move(payload));
+        std::string media = "image/png";
+        for (const char* key : {"media_type", "mimeType", "mime_type"}) {
+            if (const auto field = part.find(key); field != part.end() && field->is_string()) {
+                media = field->get<std::string>();
+                break;
+            }
+        }
+        return make_image_ref("data:" + media + ";base64," + payload);
+    }
+    throw std::invalid_argument("image part lacks image_url/source/data");
+}
+
+struct ParsedContent {
+    std::string text;
+    std::vector<MessagePart> parts;
+};
+
+ParsedContent parse_content_parts(const json& content) {
+    ParsedContent out;
+    auto append_text = [&](std::string_view text) {
+        out.text.append(text);
+        if (!out.parts.empty() && !out.parts.back().image.has_value()) {
+            out.parts.back().text.append(text);
+        } else {
+            MessagePart part;
+            part.text = std::string(text);
+            out.parts.push_back(std::move(part));
+        }
+    };
+    if (content.is_null()) return out;
+    if (content.is_string()) {
+        append_text(content.get_ref<const std::string&>());
+        return out;
+    }
     if (content.is_array()) {
-        std::string out;
         for (const auto& part : content) {
             if (part.is_string()) {
-                out += part.get<std::string>();
+                append_text(part.get_ref<const std::string&>());
             } else if (part.is_object()) {
                 const auto type_it = part.find("type");
                 if (type_it == part.end() || !type_it->is_string()) {
@@ -54,11 +144,14 @@ std::string extract_text_content(const json& content) {
                 if (type == "text") {
                     const auto text_it = part.find("text");
                     if (text_it != part.end() && text_it->is_string()) {
-                        out += text_it->get<std::string>();
+                        append_text(text_it->get_ref<const std::string&>());
                     }
-                } else if (type == "image" || type == "image_url" || type == "video" || type == "video_url" ||
-                           type == "audio" || type == "audio_url") {
-                    throw std::invalid_argument("images and media are not supported on HTTP; use plain text content");
+                } else if (type == "image_url" || type == "image") {
+                    MessagePart image_part;
+                    image_part.image = parse_image_part(part);
+                    out.parts.push_back(std::move(image_part));
+                } else if (type == "video" || type == "video_url" || type == "audio" || type == "audio_url") {
+                    throw std::invalid_argument("video and audio content parts are not supported");
                 } else {
                     throw std::invalid_argument("unsupported content part type: " + type);
                 }
@@ -68,7 +161,11 @@ std::string extract_text_content(const json& content) {
         }
         return out;
     }
-    return dump_json_safe(content);
+    out.text = dump_json_safe(content);
+    MessagePart part;
+    part.text = out.text;
+    out.parts.push_back(std::move(part));
+    return out;
 }
 
 std::string extract_reasoning(const json& val) {
@@ -139,7 +236,7 @@ std::vector<ChatMessage> reorder_tool_messages(std::vector<ChatMessage> input) {
             std::stable_sort(pending.begin(), pending.end(),
                              [](const PendingTool& a, const PendingTool& b) { return a.pos < b.pos; });
         }
-        for (auto& item : pending) out.push_back(std::move(item.msg));
+        for (auto& item : pending) current.push_back(std::move(item.msg));
         pending.clear();
         unresolved = false;
     };
@@ -153,7 +250,7 @@ std::vector<ChatMessage> reorder_tool_messages(std::vector<ChatMessage> input) {
                     if (!tc.id.empty()) call_ids.push_back(tc.id);
                 }
             }
-            out.push_back(std::move(msg));
+            current.push_back(std::move(msg));
         } else {
             PendingTool pt;
             if (!msg.tool_call_id.empty()) {
@@ -207,17 +304,17 @@ std::string render_tools_block(const std::vector<json>& tools) {
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
     for (const auto& t : tools) {
         out += dump_json_safe(t);
-        out.push_back('\n');
+        current.push_back('\n');
     }
     out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
     return out;
 }
 
-void encode_tool_calls(const Tokenizer& tokenizer, std::vector<std::uint32_t>& out,
+void encode_tool_calls(const PromptEncoder& tokenizer, std::vector<std::uint32_t>& out,
                        const std::vector<ToolCallInput>& tool_calls, std::uint32_t tok_tool_start,
                        std::uint32_t tok_tool_end) {
     for (const auto& tc : tool_calls) {
-        out.push_back(tok_tool_start);
+        current.push_back(tok_tool_start);
         std::string body = "\n<function=" + tc.name + ">\n";
         if (tc.arguments.is_object()) {
             for (const auto& [k, v] : tc.arguments.items()) {
@@ -227,8 +324,8 @@ void encode_tool_calls(const Tokenizer& tokenizer, std::vector<std::uint32_t>& o
             }
         }
         body += "</function>\n";
-        append_encoded(tokenizer, out, body);
-        out.push_back(tok_tool_end);
+        append_encoded(tokenizer, current, body);
+        current.push_back(tok_tool_end);
     }
 }
 
@@ -268,7 +365,16 @@ OpenAiChatRequest parse_openai_chat_request(const nlohmann::json& request, std::
             throw std::invalid_argument("unsupported message role: " + parsed.role);
         }
         if (const auto content_it = msg.find("content"); content_it != msg.end()) {
-            parsed.content = extract_text_content(*content_it);
+            ParsedContent content = parse_content_parts(*content_it);
+            parsed.content = std::move(content.text);
+            parsed.parts = std::move(content.parts);
+        }
+        if (parsed.role != "user" && parsed.role != "tool") {
+            for (const auto& part : parsed.parts) {
+                if (part.image.has_value()) {
+                    throw std::invalid_argument("images are only supported in user and tool messages");
+                }
+            }
         }
         if (parsed.role == "assistant") {
             if (const auto rc = msg.find("reasoning_content"); rc != msg.end()) {
@@ -310,6 +416,15 @@ OpenAiChatRequest parse_openai_chat_request(const nlohmann::json& request, std::
             }
         }
         raw_messages.push_back(std::move(parsed));
+    }
+    std::size_t image_count = 0;
+    for (const auto& msg : raw_messages) {
+        for (const auto& part : msg.parts) {
+            if (part.image.has_value()) ++image_count;
+        }
+    }
+    if (image_count > kMaxImagesPerRequest) {
+        throw std::invalid_argument("at most " + std::to_string(kMaxImagesPerRequest) + " images per request");
     }
     req.messages = reorder_tool_messages(std::move(raw_messages));
 
@@ -445,24 +560,50 @@ ChatPrompt encode_qwen4_chat(const Tokenizer& tokenizer, const OpenAiChatRequest
     const std::uint32_t tok_think_end = tokenizer.control("</think>");
     const std::uint32_t tok_tool_start = tokenizer.control("<tool_call>");
     const std::uint32_t tok_tool_end = tokenizer.control("</tool_call>");
+    const std::uint32_t tok_vision_start = tokenizer.control("<|vision_start|>");
+    const std::uint32_t tok_vision_end = tokenizer.control("<|vision_end|>");
     const auto tok_newline = tokenizer.encode("\n");
 
     ChatPrompt result;
-    auto& out = result.after;
-    auto push_nl = [&]() { out.insert(out.end(), tok_newline.begin(), tok_newline.end()); };
+    std::vector<std::uint32_t> current;
+    auto push_nl = [&]() { current.insert(current.end(), tok_newline.begin(), tok_newline.end()); };
+    auto flush = [&]() {
+        if (current.empty()) return;
+        result.text_tokens += current.size();
+        result.segments.push_back(PromptSegment{std::move(current), std::nullopt});
+        current.clear();
+    };
+    auto render_parts = [&](const ChatMessage& msg) {
+        if (msg.parts.empty()) {
+            append_encoded(tokenizer, current, msg.content);
+            return;
+        }
+        for (const auto& part : msg.parts) {
+            if (part.image.has_value()) {
+                // Text before the image ends with <|vision_start|>; the text after
+                // it resumes with <|vision_end|>, matching the Qwen4 template.
+                current.push_back(tok_vision_start);
+                flush();
+                result.segments.push_back(PromptSegment{{}, *part.image});
+                current.push_back(tok_vision_end);
+            } else {
+                append_encoded(tokenizer, current, part.text);
+            }
+        }
+    };
 
     // System header: Reasoning effort + optional <tools> schema block.
-    out.push_back(tok_im_start);
-    append_encoded(tokenizer, out, "system\nReasoning effort is set to " + req.reasoning_effort + ".");
+    current.push_back(tok_im_start);
+    append_encoded(tokenizer, current, "system\nReasoning effort is set to " + req.reasoning_effort + ".");
     if (!req.tools.empty()) {
-        append_encoded(tokenizer, out, "\n\n" + render_tools_block(req.tools));
-        out.push_back(tok_tool_start);
+        append_encoded(tokenizer, current, "\n\n" + render_tools_block(req.tools));
+        current.push_back(tok_tool_start);
         append_encoded(
-            tokenizer, out,
+            tokenizer, current,
             "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
-        out.push_back(tok_tool_end);
+        current.push_back(tok_tool_end);
     }
-    out.push_back(tok_im_end);
+    current.push_back(tok_im_end);
     push_nl();
 
     std::size_t last_user = 0;
@@ -479,45 +620,52 @@ ChatPrompt encode_qwen4_chat(const Tokenizer& tokenizer, const OpenAiChatRequest
     for (std::size_t i = 0; i < req.messages.size(); ++i) {
         const auto& msg = req.messages[i];
         if (msg.role == "system" || msg.role == "user") {
-            out.push_back(tok_im_start);
-            append_encoded(tokenizer, out, msg.role + "\n");
-            append_encoded(tokenizer, out, msg.content);
-            out.push_back(tok_im_end);
+            current.push_back(tok_im_start);
+            append_encoded(tokenizer, current, msg.role + "\n");
+            render_parts(msg);
+            current.push_back(tok_im_end);
             push_nl();
         } else if (msg.role == "assistant") {
-            out.push_back(tok_im_start);
-            append_encoded(tokenizer, out, "assistant\n");
-            out.push_back(tok_think_start);
+            current.push_back(tok_im_start);
+            append_encoded(tokenizer, current, "assistant\n");
+            current.push_back(tok_think_start);
             const std::string reasoning =
                 (!req.preserve_thinking && has_user && i < last_user) ? std::string{} : msg.reasoning;
-            if (!reasoning.empty()) append_encoded(tokenizer, out, reasoning);
-            out.push_back(tok_think_end);
+            if (!reasoning.empty()) append_encoded(tokenizer, current, reasoning);
+            current.push_back(tok_think_end);
             const std::string content = trim_copy(msg.content);
-            if (!content.empty()) append_encoded(tokenizer, out, content);
+            if (!content.empty()) append_encoded(tokenizer, current, content);
             if (!msg.tool_calls.empty()) {
-                encode_tool_calls(tokenizer, out, msg.tool_calls, tok_tool_start, tok_tool_end);
+                encode_tool_calls(tokenizer, current, msg.tool_calls, tok_tool_start, tok_tool_end);
             }
-            out.push_back(tok_im_end);
+            current.push_back(tok_im_end);
             push_nl();
         } else if (msg.role == "tool") {
-            out.push_back(tok_im_start);
-            append_encoded(tokenizer, out, "tool\n");
-            append_encoded(tokenizer, out, msg.content);
+            current.push_back(tok_im_start);
+            append_encoded(tokenizer, current, "tool\n");
+            render_parts(msg);
             push_nl();
-            out.push_back(tok_im_end);
+            current.push_back(tok_im_end);
             push_nl();
         }
     }
 
     // Generation prompt: <|im_start|>assistant\n<think>[</think>]
-    out.push_back(tok_im_start);
-    append_encoded(tokenizer, out, "assistant\n");
-    out.push_back(tok_think_start);
+    current.push_back(tok_im_start);
+    append_encoded(tokenizer, current, "assistant\n");
+    current.push_back(tok_think_start);
     if (req.reasoning_effort == "off") {
-        out.push_back(tok_think_end);
+        current.push_back(tok_think_end);
     }
-    result.text_tokens = out.size();
+    flush();
     return result;
+}
+
+ChatPrompt encode_qwen4_chat(const Tokenizer& tokenizer, const OpenAiChatRequest& req) {
+    PromptEncoder encoder;
+    encoder.encode = [&tokenizer](std::string_view text) { return tokenizer.encode(text); };
+    encoder.control = [&tokenizer](std::string_view text) { return tokenizer.control(text); };
+    return encode_qwen4_chat(encoder, req);
 }
 
 std::optional<ParsedToolCall> parse_qwen4_tool_call(std::string_view raw, const ToolSchemaMap& schemas,
