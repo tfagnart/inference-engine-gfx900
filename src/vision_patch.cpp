@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // Portions derived from llama.cpp tools/mtmd (mtmd-graph.cpp
@@ -79,7 +80,9 @@ std::size_t arena_size(std::size_t patches, std::size_t copies) {
 void compute(ggml_context* ctx, ggml_tensor* output) {
     auto* graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, output);
-    auto plan = ggml_graph_plan(graph, 1, nullptr);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int threads = hw > 0 ? static_cast<int>(std::min<unsigned>(hw, 16)) : 1;
+    auto plan = ggml_graph_plan(graph, threads, nullptr);
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
     if (ggml_graph_compute(graph, &plan) != GGML_STATUS_SUCCESS) {

@@ -41,6 +41,9 @@ namespace {
 // set_default_max_tokens(46*46) with patch_area = (16*2)^2 = 1024.
 constexpr std::uint64_t default_min_pixels = 8192;     // 8 * 1024
 constexpr std::uint64_t default_max_pixels = 2166784;  // 46 * 46 * 1024
+// CPU vision attention is quadratic in patches; cap the prepared size so one
+// image stays within a few seconds and a bounded arena on the serving box.
+constexpr std::uint64_t cpu_max_pixels = 512 * 512;
 
 struct ImageSize {
     int width;
@@ -302,7 +305,7 @@ VisionPreprocessor::VisionPreprocessor(const GgufFile& projector) {
     if (min_pixels == 0 || max_pixels == 0) {
         throw std::runtime_error("vision image pixel limits must be positive");
     }
-    const auto capped_max = std::min(max_pixels, default_max_pixels);
+    const auto capped_max = std::min({max_pixels, default_max_pixels, cpu_max_pixels});
     min_pixels_ = static_cast<int>(std::min(min_pixels, capped_max));
     max_pixels_ = static_cast<int>(capped_max);
 }

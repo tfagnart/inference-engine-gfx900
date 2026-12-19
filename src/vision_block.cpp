@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // Portions derived from llama.cpp tools/mtmd (mtmd-graph.cpp build_norm /
@@ -308,7 +309,9 @@ std::vector<float> VisionBlock::forward(std::span<const float> input, std::size_
     if (!ggml_gallocr_alloc_graph(gallocr.get(), graph)) {
         throw std::runtime_error("ggml vision block allocation failed");
     }
-    auto plan = ggml_graph_plan(graph, 1, nullptr);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int threads = hw > 0 ? static_cast<int>(std::min<unsigned>(hw, 16)) : 1;
+    auto plan = ggml_graph_plan(graph, threads, nullptr);
     std::vector<std::uint8_t> work(plan.work_size);
     plan.work_data = work.data();
     if (!nodes.empty()) {
