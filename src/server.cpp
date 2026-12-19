@@ -488,7 +488,7 @@ bool serve(const Options& options) {
                                      " token context");
             }
         }
-        const bool has_images = !state->images.empty();
+        const bool has_images = !resolved.images.empty();
         auto model = make_model();
         GreedyGenerator generator(*model, eog);
         auto* fast = model->fast_state();
@@ -694,10 +694,10 @@ bool serve(const Options& options) {
             "call_" + id + "_", req_obj.tool_schemas);
         auto* fast = state->model->fast_state();
         state->spec_k = spec_k;
-        state->use_mtp = (spec_k > 0 && fast && fast->has_mtp());
+        state->use_mtp = (spec_k > 0 && fast && fast->has_mtp() && state->images.empty());
         if (state->use_mtp) fast->set_mtp_enabled(true);
         state->guard = std::make_unique<gfx900::Monitor::RequestGuard>(
-            monitor, id, prompt.text_tokens, limit, true, state->use_mtp ? spec_k : 0, get_cache_snap());
+            monitor, id, prompt_tokens, limit, true, state->use_mtp ? spec_k : 0, get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
         }
@@ -751,15 +751,15 @@ bool serve(const Options& options) {
                     {"id", state.id}, {"object", "chat.completion.chunk"}, {"created", state.created},
                     {"model", model_id},
                     {"choices", json::array()},
-                    {"usage", {{"prompt_tokens", state.prompt.text_tokens},
+                    {"usage", {{"prompt_tokens", state.prompt_tokens},
                                {"completion_tokens", state.completion_tokens},
-                               {"total_tokens", state.prompt.text_tokens + state.completion_tokens}}}};
+                               {"total_tokens", state.prompt_tokens + state.completion_tokens}}}};
                 payload += "data: " + dump_json(usage_chunk) + "\n\n";
             }
             payload += "data: [DONE]\n\n";
             if (!sink.write(payload.data(), payload.size())) return false;
             std::cerr << std::fixed << std::setprecision(1)
-                      << "image_ms=0.0 text_tokens=" << state.prompt.text_tokens
+                      << "image_ms=" << state.image_ms << " text_tokens=" << state.prompt.text_tokens
                       << " prefill_ms=" << state.generator->prefill_ms()
                       << " decode_ms=" << (state.use_mtp ? state.decode_ms : state.generator->decode_ms())
                       << " decode_steps=" << (state.use_mtp ? state.decode_steps : state.generator->decode_steps())
@@ -798,7 +798,7 @@ bool serve(const Options& options) {
                         std::uint32_t candidate = 0;
                         if (state->use_mtp) {
                             if (first) {
-                                candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                                candidate = state->generator->prefill_resolved(state->prompt, state->images, sink.is_writable);
                                 state->next_tok = candidate;
                                 state->guard->on_prefill_done(state->generator->prefill_ms(),
                                                               !state->generator->is_eog(candidate), get_cache_snap());
@@ -834,7 +834,7 @@ bool serve(const Options& options) {
                             }
                         } else {
                             if (first) {
-                                candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                                candidate = state->generator->prefill_resolved(state->prompt, state->images, sink.is_writable);
                                 state->guard->on_prefill_done(state->generator->prefill_ms(),
                                                               !state->generator->is_eog(candidate), get_cache_snap());
                             } else {
@@ -906,6 +906,9 @@ bool serve(const Options& options) {
         try {
             const auto parsed =
                 gfx900::parse_openai_chat_request(request, model_id, default_tokens, max_tokens);
+            if (parsed.has_images() && !vision) {
+                throw InvalidRequest("vision projector not loaded");
+            }
             const ChatPrompt prompt = gfx900::encode_qwen4_chat(tokenizer, parsed);
             if (prompt.text_tokens >= context) {
                 throw InvalidRequest("prompt exceeds the " + std::to_string(context) + " token context");

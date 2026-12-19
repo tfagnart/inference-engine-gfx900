@@ -236,7 +236,7 @@ std::vector<ChatMessage> reorder_tool_messages(std::vector<ChatMessage> input) {
             std::stable_sort(pending.begin(), pending.end(),
                              [](const PendingTool& a, const PendingTool& b) { return a.pos < b.pos; });
         }
-        for (auto& item : pending) current.push_back(std::move(item.msg));
+        for (auto& item : pending) out.push_back(std::move(item.msg));
         pending.clear();
         unresolved = false;
     };
@@ -250,7 +250,7 @@ std::vector<ChatMessage> reorder_tool_messages(std::vector<ChatMessage> input) {
                     if (!tc.id.empty()) call_ids.push_back(tc.id);
                 }
             }
-            current.push_back(std::move(msg));
+            out.push_back(std::move(msg));
         } else {
             PendingTool pt;
             if (!msg.tool_call_id.empty()) {
@@ -304,7 +304,7 @@ std::string render_tools_block(const std::vector<json>& tools) {
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
     for (const auto& t : tools) {
         out += dump_json_safe(t);
-        current.push_back('\n');
+        out += '\n';
     }
     out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
     return out;
@@ -314,7 +314,7 @@ void encode_tool_calls(const PromptEncoder& tokenizer, std::vector<std::uint32_t
                        const std::vector<ToolCallInput>& tool_calls, std::uint32_t tok_tool_start,
                        std::uint32_t tok_tool_end) {
     for (const auto& tc : tool_calls) {
-        current.push_back(tok_tool_start);
+        out.push_back(tok_tool_start);
         std::string body = "\n<function=" + tc.name + ">\n";
         if (tc.arguments.is_object()) {
             for (const auto& [k, v] : tc.arguments.items()) {
@@ -324,8 +324,8 @@ void encode_tool_calls(const PromptEncoder& tokenizer, std::vector<std::uint32_t
             }
         }
         body += "</function>\n";
-        append_encoded(tokenizer, current, body);
-        current.push_back(tok_tool_end);
+        append_encoded(tokenizer, out, body);
+        out.push_back(tok_tool_end);
     }
 }
 
