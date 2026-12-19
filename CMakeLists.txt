@@ -23,6 +23,14 @@ target_compile_options(gfx900-embeddings PRIVATE -mf16c)
 
 add_library(gfx900-vision STATIC src/vision_image.cpp)
 target_link_libraries(gfx900-vision PUBLIC gfx900-gguf)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(WEBP IMPORTED_TARGET libwebp)
+endif()
+if(WEBP_FOUND)
+    target_compile_definitions(gfx900-vision PRIVATE GFX900_WEBP)
+    target_link_libraries(gfx900-vision PRIVATE PkgConfig::WEBP)
+endif()
 
 set(GFX900_LLAMA_CPP "" CACHE PATH "Pinned llama.cpp checkout with a CPU ggml build")
 set(GFX900_ROCM_SDK "" CACHE PATH "ROCm SDK development root for the optional HIP expert path")
@@ -36,8 +44,9 @@ if(GFX900_LLAMA_CPP)
     target_link_libraries(gfx900-tokenizer PUBLIC gfx900-gguf)
 
     target_sources(gfx900-vision PRIVATE src/vision_patch.cpp src/vision_block.cpp src/vision_encoder.cpp
-        src/hip_vision.cpp)
+        src/vision_decode.cpp src/hip_vision.cpp)
     target_include_directories(gfx900-vision PRIVATE "${GFX900_LLAMA_CPP}/ggml/include")
+    target_include_directories(gfx900-vision SYSTEM PRIVATE "${GFX900_LLAMA_CPP}/vendor/stb")
     target_link_libraries(gfx900-vision PRIVATE
         "${GFX900_LLAMA_CPP}/build/bin/libggml-cpu.so" "${GFX900_LLAMA_CPP}/build/bin/libggml-base.so")
 
@@ -136,13 +145,13 @@ if(GFX900_LLAMA_CPP)
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/monitor/index.html"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
         VERBATIM)
-    add_executable(gfx900-server src/server.cpp src/openai_chat.cpp "${GFX900_MONITOR_UI_HPP}")
+    add_executable(gfx900-server src/server.cpp src/openai_chat.cpp src/vision_service.cpp "${GFX900_MONITOR_UI_HPP}")
     target_include_directories(gfx900-server PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "${GFX900_LLAMA_CPP}/vendor/cpp-httplib"
         "${GFX900_LLAMA_CPP}/vendor")
     target_sources(gfx900-server PRIVATE "${GFX900_LLAMA_CPP}/vendor/cpp-httplib/httplib.cpp")
-    target_link_libraries(gfx900-server PRIVATE gfx900-chat gfx900-monitor)
+    target_link_libraries(gfx900-server PRIVATE gfx900-chat gfx900-monitor gfx900-vision)
 
     if(GFX900_ROCM_SDK)
         # Fast mode: native Wave64 GEMV and layer kernels (no bit parity with the CPU oracle).
@@ -242,7 +251,7 @@ if(BUILD_TESTING)
 
         add_executable(openai-chat-test tests/openai_chat.cpp src/openai_chat.cpp)
         target_include_directories(openai-chat-test PRIVATE "${GFX900_LLAMA_CPP}/vendor")
-        target_link_libraries(openai-chat-test PRIVATE gfx900-chat)
+        target_link_libraries(openai-chat-test PRIVATE gfx900-chat gfx900-vision)
         add_test(NAME openai-chat COMMAND openai-chat-test)
     endif()
 endif()
