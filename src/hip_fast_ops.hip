@@ -836,6 +836,82 @@ __global__ __launch_bounds__(1024) void k_argmax(const float* logits, size_t n, 
     }
 }
 
+__global__ __launch_bounds__(1024) void k_argmax_prob(const float* logits, size_t n, std::uint32_t* out_idx,
+                                                      float* out_prob) {
+    __shared__ float sv[16];
+    __shared__ float sl[16];
+    __shared__ std::uint32_t si[16];
+    float best = -INFINITY;
+    float sum_e = 0.0f;
+    std::uint32_t bi = 0xffffffffu;
+    for (size_t i = threadIdx.x; i < n; i += 1024) {
+        const float v = logits[i];
+        if (bi == 0xffffffffu) {
+            best = v;
+            bi = static_cast<std::uint32_t>(i);
+            sum_e = 1.0f;
+        } else if (v > best) {
+            sum_e = sum_e * __expf(best - v) + 1.0f;
+            best = v;
+            bi = static_cast<std::uint32_t>(i);
+        } else {
+            sum_e += __expf(v - best);
+        }
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        const float ov = __shfl_down(best, off, 64);
+        const float ol = __shfl_down(sum_e, off, 64);
+        const std::uint32_t oi = __shfl_down(bi, off, 64);
+        if (ol > 0.0f) {
+            if (sum_e == 0.0f) {
+                best = ov;
+                sum_e = ol;
+                bi = oi;
+            } else {
+                const float nm = fmaxf(best, ov);
+                sum_e = sum_e * __expf(best - nm) + ol * __expf(ov - nm);
+                if (ov > best || (ov == best && oi < bi)) {
+                    best = ov;
+                    bi = oi;
+                } else {
+                    best = nm;
+                }
+            }
+        }
+    }
+    if ((threadIdx.x & 63) == 0) {
+        sv[threadIdx.x >> 6] = best;
+        sl[threadIdx.x >> 6] = sum_e;
+        si[threadIdx.x >> 6] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float b = sv[0];
+        float l = sl[0];
+        std::uint32_t idx = si[0];
+        for (int w = 1; w < 16; ++w) {
+            if (sl[w] <= 0.0f) continue;
+            if (l <= 0.0f) {
+                b = sv[w];
+                l = sl[w];
+                idx = si[w];
+            } else {
+                const float nm = fmaxf(b, sv[w]);
+                l = l * __expf(b - nm) + sl[w] * __expf(sv[w] - nm);
+                if (sv[w] > b || (sv[w] == b && si[w] < idx)) {
+                    b = sv[w];
+                    idx = si[w];
+                } else {
+                    b = nm;
+                }
+            }
+        }
+        *out_idx = idx;
+        *out_prob = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    }
+}
+
 } // namespace
 
 hipError_t launch_init_residual(const float* embedding, float* residual, int tokens, hipStream_t s) {
@@ -970,6 +1046,11 @@ hipError_t launch_hybrid_wait(HybridMailbox* d_mbox, int layer, hipStream_t s) {
 }
 hipError_t launch_argmax(const float* logits, std::size_t n, std::uint32_t* out, hipStream_t s) {
     hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, s, logits, n, out);
+    return hipGetLastError();
+}
+hipError_t launch_argmax_prob(const float* logits, std::size_t n, std::uint32_t* out_idx, float* out_prob,
+                              hipStream_t s) {
+    hipLaunchKernelGGL(k_argmax_prob, dim3(1), dim3(1024), 0, s, logits, n, out_idx, out_prob);
     return hipGetLastError();
 }
 

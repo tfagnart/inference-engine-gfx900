@@ -12,6 +12,7 @@
 #include "hip_fast.hpp"
 #include "monitor.hpp"
 #include "monitor_ui.hpp"
+#include "openai_chat.hpp"
 #include "text_model.hpp"
 #include "tokenizer.hpp"
 
@@ -54,10 +55,10 @@ constexpr std::string_view weights_name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-o
 constexpr std::string_view ngram_name = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf";
 constexpr std::string_view model_id = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
 
-constexpr std::size_t default_tokens = 128;
+constexpr std::size_t default_tokens = 16384;
 constexpr std::size_t max_tokens = 131072;
 constexpr std::uint64_t server_context = 131072;
-constexpr std::size_t max_body_bytes = 4 * 1024 * 1024; // one user message; guards absurd bodies
+constexpr std::size_t max_body_bytes = 32 * 1024 * 1024; // guards absurd multi-turn + tool bodies
 
 // Invalid UTF-8 can never reach the wire: replace turns it into U+FFFD instead
 // of throwing during serialization.
@@ -76,6 +77,7 @@ constexpr std::string_view usage =
     "                     -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
     "  --exact            with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
     "  --spec N           MTP speculative draft length 0..4 (default: 1 with --hip)\n"
+    "  --spec-min-p F     MTP confidence gate 0.0..1.0 (default: 0.50 when spec>=2)\n"
     "  --metrics-log FILE append request history JSONL to FILE and reload on start\n"
     "  --monitor-dir DIR  optional directory with index.html overriding embedded UI\n";
 
@@ -135,6 +137,7 @@ struct Options {
     bool hip = false;
     bool exact = false;
     int spec = -1;
+    float spec_min_p = -1.0f;
     std::filesystem::path metrics_log;
     std::filesystem::path monitor_dir;
 };
@@ -171,6 +174,14 @@ Options parse(int argc, char** argv) {
                 throw UsageError("--spec must be an integer in 0..4");
             }
             options.spec = spec;
+        } else if (arg == "--spec-min-p") {
+            const auto text = value();
+            float p = -1.0f;
+            const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), p);
+            if (error != std::errc() || last != text.data() + text.size() || p < 0.0f || p > 1.0f) {
+                throw UsageError("--spec-min-p must be a float in 0.0..1.0");
+            }
+            options.spec_min_p = p;
         } else if (arg == "--metrics-log") {
             options.metrics_log = value();
         } else if (arg == "--monitor-dir") {
@@ -182,42 +193,19 @@ Options parse(int argc, char** argv) {
     return options;
 }
 
-// Buffer only a UTF-8 sequence that might finish in the next token. JSON
-// serialization replaces malformed bytes the same way for both response modes.
-std::string drain_utf8(std::string& pending, std::string_view bytes) {
-    pending.append(bytes);
-    if (pending.empty()) return {};
-
-    std::size_t start = pending.size() - 1;
-    while (start > 0 && pending.size() - start < 4 &&
-           (static_cast<std::uint8_t>(pending[start]) & 0xc0) == 0x80) {
-        --start;
-    }
-    const auto lead = static_cast<std::uint8_t>(pending[start]);
-    const std::size_t width = lead < 0xc2 || lead > 0xf4 ? 1 :
-                              lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-    const auto suffix = pending.size() - start;
-    bool split = suffix < width;
-    if (split && suffix > 1) {
-        const auto second = static_cast<std::uint8_t>(pending[start + 1]);
-        split = (lead != 0xe0 || second >= 0xa0) && (lead != 0xed || second < 0xa0) &&
-                (lead != 0xf0 || second >= 0x90) && (lead != 0xf4 || second < 0x90);
-    }
-    const auto count = split ? start : pending.size();
-    auto content = pending.substr(0, count);
-    pending.erase(0, count);
-    return content;
-}
-
 // Streaming state; the per-request TextModel lives here so it outlives the handler.
 struct StreamState {
     std::string id;
     std::int64_t created = 0;
     ChatPrompt prompt;
+    gfx900::OpenAiChatRequest req;
     std::size_t limit = 0;
     std::unique_ptr<TextModel> model;
     std::unique_ptr<GreedyGenerator> generator;
-    std::string pending;
+    std::unique_ptr<gfx900::Qwen4OutputParser> parser;
+    bool sent_role = false;
+    std::size_t emitted_tool_calls = 0;
+    std::string content_tail;
     std::size_t completion_tokens = 0;
     int spec_k = 0;
     bool use_mtp = false;
@@ -227,14 +215,9 @@ struct StreamState {
     std::size_t q_pos = 0;
     std::uint32_t next_tok = 0;
     bool done_eog = false;
+    bool stopped_seq = false;
     std::unique_lock<std::mutex> inference_lock;
     std::unique_ptr<gfx900::Monitor::RequestGuard> guard;
-};
-
-struct ChatParams {
-    std::string prompt;
-    std::size_t limit = default_tokens;
-    bool stream = false;
 };
 
 bool serve(const Options& options) {
@@ -242,6 +225,10 @@ bool serve(const Options& options) {
     const GgufFile shard(options.models_dir / ngram_name);
     const Tokenizer tokenizer(weights);
     const auto eog = gfx900::eog_ids(tokenizer);
+    const std::uint32_t tok_think_start = tokenizer.control("<think>");
+    const std::uint32_t tok_think_end = tokenizer.control("</think>");
+    const std::uint32_t tok_tool_start = tokenizer.control("<tool_call>");
+    const std::uint32_t tok_tool_end = tokenizer.control("</tool_call>");
     const auto model_context = weights.metadata_unsigned("qwen4exp.context_length");
     if (!model_context || *model_context == 0) {
         throw std::runtime_error("weights lack qwen4exp.context_length");
@@ -262,6 +249,7 @@ bool serve(const Options& options) {
     };
 
     const int spec_k = (options.spec >= 0) ? options.spec : ((options.hip && !options.exact) ? 1 : 0);
+    const float spec_min_p = (options.spec_min_p >= 0.0f) ? options.spec_min_p : (spec_k >= 2 ? 0.50f : 0.0f);
 
     // Preload before listening: one TextModel validates and uploads the HIP weights.
     // Per-request models reuse the resident tensors through the same backend.
@@ -386,8 +374,15 @@ bool serve(const Options& options) {
             });
     });
 
-    const auto send_error = [](httplib::Response& res, int status, const std::string& type,
-                               const std::string& message) {
+    const auto set_cors = [](httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    };
+
+    const auto send_error = [&set_cors](httplib::Response& res, int status, const std::string& type,
+                                        const std::string& message) {
+        set_cors(res);
         res.status = status;
         json body;
         body["error"] = json{{"message", message}, {"type", type}};
@@ -395,7 +390,17 @@ bool serve(const Options& options) {
         res.set_content(dump_json(body), "application/json");
     };
 
+    server.Options("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
+        res.status = 204;
+    });
+    server.Options("/v1/chat/completions", [&](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
+        res.status = 204;
+    });
+
     server.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
         res.set_content(dump_json(json{{"object", "list"},
                                       {"data", json::array({json{{"id", model_id}, {"object", "model"},
                                                                  {"created", std::time(nullptr)},
@@ -403,50 +408,25 @@ bool serve(const Options& options) {
                         "application/json");
     });
 
-    const auto validate = [](const json& request) {
-        if (!request.is_object()) throw InvalidRequest("request body must be a JSON object");
-        const auto model = request.find("model");
-        if (model == request.end() || !model->is_string() || model->get<std::string>() != model_id) {
-            throw InvalidRequest("unsupported model; this server only serves " + std::string(model_id));
-        }
-        const auto messages = request.find("messages");
-        if (messages == request.end() || !messages->is_array() || messages->size() != 1) {
-            throw InvalidRequest("messages must hold exactly one user message; chat history is not supported");
-        }
-        const auto& message = messages->at(0);
-        if (!message.is_object()) throw InvalidRequest("each message must be a JSON object");
-        const auto role = message.find("role");
-        if (role == message.end() || !role->is_string() || role->get<std::string>() != "user") {
-            throw InvalidRequest("only a single user message is supported");
-        }
-        const auto content = message.find("content");
-        if (content == message.end() || !content->is_string()) {
-            throw InvalidRequest("images are not supported; message content must be a plain text string");
-        }
-        ChatParams params;
-        params.prompt = content->get<std::string>();
-        if (const auto temperature = request.find("temperature");
-            temperature != request.end() && (!temperature->is_number() || temperature->get<double>() != 0)) {
-            throw InvalidRequest("only temperature=0 is supported; decoding is greedy");
-        }
-        // Both names are accepted; max_completion_tokens wins when both are present.
-        for (const auto key : {"max_tokens", "max_completion_tokens"}) {
-            const auto field = request.find(key);
-            if (field == request.end()) continue;
-            if (!field->is_number_integer() || field->get<std::uint64_t>() == 0 ||
-                field->get<std::uint64_t>() > max_tokens) {
-                throw InvalidRequest(std::string(key) + " must be an integer in 1.." + std::to_string(max_tokens));
-            }
-            params.limit = field->get<std::size_t>();
-        }
-        if (const auto stream = request.find("stream"); stream != request.end()) {
-            if (!stream->is_boolean()) throw InvalidRequest("stream must be a boolean");
-            params.stream = stream->get<bool>();
-        }
-        return params;
+    const auto append_event_text = [](const gfx900::OutputEvent& ev, std::string& reasoning, std::string& content,
+                                      std::vector<gfx900::ParsedToolCall>& tool_calls) {
+        if (!ev.reasoning_delta.empty()) reasoning += ev.reasoning_delta;
+        if (!ev.content_delta.empty()) content += ev.content_delta;
+        for (const auto& tc : ev.tool_calls) tool_calls.push_back(tc);
     };
 
-    const auto complete = [&](const std::string& id, const ChatPrompt& prompt, const ChatParams& params,
+    const auto matches_stop = [](const std::string& text, const std::vector<std::string>& stops) -> std::size_t {
+        for (const auto& s : stops) {
+            if (!s.empty() && text.size() >= s.size() &&
+                text.compare(text.size() - s.size(), s.size(), s) == 0) {
+                return s.size();
+            }
+        }
+        return 0;
+    };
+
+    const auto complete = [&](const std::string& id, const ChatPrompt& prompt,
+                              const gfx900::OpenAiChatRequest& req_obj, std::size_t limit,
                               const httplib::Request& req, httplib::Response& res) {
         const auto alive = [&] { return !req.is_connection_closed(); };
         if (!alive()) return;
@@ -458,8 +438,7 @@ bool serve(const Options& options) {
         const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (use_mtp) fast->set_mtp_enabled(true);
         gfx900::Monitor::RequestGuard guard(
-            monitor, id, prompt.text_tokens, params.limit, false, use_mtp ? spec_k : 0,
-            get_cache_snap());
+            monitor, id, prompt.text_tokens, limit, false, use_mtp ? spec_k : 0, get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
         }
@@ -473,38 +452,81 @@ bool serve(const Options& options) {
         }
         guard.on_prefill_done(generator.prefill_ms(), !generator.is_eog(candidate), get_cache_snap());
 
-        std::vector<std::uint32_t> generated;
+        gfx900::Qwen4OutputParser parser(tok_think_start, tok_think_end, tok_tool_start, tok_tool_end,
+                                         req_obj.reasoning_effort != "off", "call_" + id + "_",
+                                         req_obj.tool_schemas);
+        std::string reasoning_content;
+        std::string content;
+        std::vector<gfx900::ParsedToolCall> tool_calls;
+        std::size_t generated_count = 0;
         double decode_ms = 0.0;
         std::size_t decode_steps = 0;
+        bool stopped_by_seq = false;
+
+        auto feed_tok = [&](std::uint32_t tok) {
+            const std::array<std::uint32_t, 1> arr{tok};
+            append_event_text(parser.feed(tok, tokenizer.decode(arr)), reasoning_content, content, tool_calls);
+            ++generated_count;
+            if (!req_obj.stop.empty()) {
+                if (const auto len = matches_stop(content, req_obj.stop)) {
+                    content.resize(content.size() - len);
+                    stopped_by_seq = true;
+                    return true;
+                }
+            }
+            return false;
+        };
+
         if (use_mtp) {
             while (!generator.is_eog(candidate)) {
-                generated.push_back(candidate);
-                if (generated.size() == params.limit) break;
+                if (feed_tok(candidate)) break;
+                if (generated_count == limit) break;
                 if (!alive()) return;
-                const auto prev_gen = generated.size();
+                std::uint32_t step_in = candidate;
+                if (req_obj.reasoning_budget_tokens > 0 && parser.in_think() &&
+                    parser.reasoning_tokens() >= req_obj.reasoning_budget_tokens) {
+                    append_event_text(parser.force_end_think(), reasoning_content, content, tool_calls);
+                    if (generated_count + 1 < limit) {
+                        step_in = tok_think_end;
+                        ++generated_count;
+                    }
+                }
+                const auto prev_gen = generated_count;
                 const auto t0 = std::chrono::steady_clock::now();
-                const auto batch = fast->step_spec(candidate, spec_k);
+                const auto batch = fast->step_spec(step_in, spec_k, spec_min_p);
                 const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
                 decode_ms += step_ms;
                 ++decode_steps;
                 bool stop = false;
                 for (std::size_t j = 0; j + 1 < batch.size(); ++j) {
-                    if (generator.is_eog(batch[j]) || generated.size() == params.limit) {
+                    if (generator.is_eog(batch[j]) || generated_count == limit) {
                         stop = true;
                         break;
                     }
-                    generated.push_back(batch[j]);
-                    if (generated.size() == params.limit) {
+                    if (feed_tok(batch[j])) {
+                        stop = true;
+                        break;
+                    }
+                    if (generated_count == limit) {
                         stop = true;
                         break;
                     }
                 }
-                const std::size_t added = (generated.size() - prev_gen) +
+                const std::size_t added = (generated_count - prev_gen) +
                                           (!stop && !generator.is_eog(batch.back()) ? 1 : 0);
                 guard.on_decode_step(added, step_ms, to_spec_snapshot(fast->spec_stats()), get_cache_snap());
                 if (stop) break;
-                candidate = batch.back();
+                if (req_obj.reasoning_budget_tokens > 0 && parser.in_think() &&
+                    parser.reasoning_tokens() >= req_obj.reasoning_budget_tokens) {
+                    append_event_text(parser.force_end_think(), reasoning_content, content, tool_calls);
+                    candidate = tok_think_end;
+                } else {
+                    candidate = batch.back();
+                }
             }
+            append_event_text(parser.finish(), reasoning_content, content, tool_calls);
+            const char* reason = !tool_calls.empty() ? "tool_calls"
+                                 : (stopped_by_seq || generator.is_eog(candidate) ? "stop" : "length");
             const auto st = fast->spec_stats();
             const double acc = st.drafted ? (100.0 * static_cast<double>(st.accepted) / st.drafted) : 0.0;
             const double tpc = st.cycles ? (static_cast<double>(st.emitted) / st.cycles) : 0.0;
@@ -512,30 +534,57 @@ bool serve(const Options& options) {
                       << "image_ms=0.0 text_tokens=" << prompt.text_tokens
                       << " prefill_ms=" << generator.prefill_ms()
                       << " decode_ms=" << decode_ms << " decode_steps=" << decode_steps
-                      << " generated_tokens=" << generated.size()
+                      << " generated_tokens=" << generated_count
                       << " spec_k=" << spec_k << " spec_accept=" << acc << "%"
                       << std::setprecision(2) << " tok_per_cyc=" << tpc << '\n';
-            guard.complete(generated.size() == params.limit ? "length" : "stop", generated.size(),
-                           to_spec_snapshot(st), get_cache_snap());
+            guard.complete(reason, generated_count, to_spec_snapshot(st), get_cache_snap());
         } else {
             while (!generator.is_eog(candidate)) {
-                generated.push_back(candidate);
-                if (generated.size() == params.limit) break;
+                if (feed_tok(candidate)) break;
+                if (generated_count == limit) break;
                 if (!alive()) return;
                 const auto t0 = std::chrono::steady_clock::now();
-                candidate = generator.next();
+                if (req_obj.reasoning_budget_tokens > 0 && parser.in_think() &&
+                    parser.reasoning_tokens() >= req_obj.reasoning_budget_tokens) {
+                    append_event_text(parser.force_end_think(), reasoning_content, content, tool_calls);
+                    candidate = generator.step_forced(tok_think_end);
+                } else {
+                    candidate = generator.next();
+                }
                 const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
                 guard.on_decode_step(generator.is_eog(candidate) ? 0 : 1, step_ms, {}, get_cache_snap());
             }
+            append_event_text(parser.finish(), reasoning_content, content, tool_calls);
             std::cerr << std::fixed << std::setprecision(1)
                       << "image_ms=0.0 text_tokens=" << prompt.text_tokens
                       << " prefill_ms=" << generator.prefill_ms()
                       << " decode_ms=" << generator.decode_ms()
                       << " decode_steps=" << generator.decode_steps()
-                      << " generated_tokens=" << generated.size() << '\n';
-            guard.complete(generated.size() == params.limit ? "length" : "stop", generated.size(),
-                           {}, get_cache_snap());
+                      << " generated_tokens=" << generated_count << '\n';
+            const char* reason = !tool_calls.empty() ? "tool_calls"
+                                 : (stopped_by_seq || generator.is_eog(candidate) ? "stop" : "length");
+            guard.complete(reason, generated_count, {}, get_cache_snap());
         }
+
+        const char* finish_reason = !tool_calls.empty() ? "tool_calls"
+                                    : (stopped_by_seq || generated_count < limit ? "stop" : "length");
+        json message = {{"role", "assistant"}, {"refusal", json()}};
+        if (!tool_calls.empty()) {
+            message["content"] = content.empty() ? json() : json(content);
+            json tcs = json::array();
+            for (const auto& tc : tool_calls) {
+                tcs.push_back(json{{"id", tc.id},
+                                   {"type", "function"},
+                                   {"function", {{"name", tc.name}, {"arguments", tc.arguments_json}}}});
+            }
+            message["tool_calls"] = std::move(tcs);
+        } else {
+            message["content"] = content;
+        }
+        if (!reasoning_content.empty()) {
+            message["reasoning_content"] = reasoning_content;
+        }
+
         const json response = {
             {"id", id},
             {"object", "chat.completion"},
@@ -543,48 +592,97 @@ bool serve(const Options& options) {
             {"model", model_id},
             {"choices", json::array({json{
                 {"index", 0},
-                {"message", {{"role", "assistant"}, {"content", tokenizer.decode(generated)}, {"refusal", json()}}},
-                {"finish_reason", generated.size() == params.limit ? "length" : "stop"},
+                {"message", std::move(message)},
+                {"finish_reason", finish_reason},
                 {"logprobs", json()}}})},
             {"usage", {{"prompt_tokens", prompt.text_tokens},
-                       {"completion_tokens", generated.size()},
-                       {"total_tokens", prompt.text_tokens + generated.size()}}},
+                       {"completion_tokens", generated_count},
+                       {"total_tokens", prompt.text_tokens + generated_count}}},
         };
+        set_cors(res);
         res.set_content(dump_json(response), "application/json");
     };
 
-    const auto stream = [&](const std::string& id, const ChatPrompt& prompt, const ChatParams& params,
-                            httplib::Response& res) {
+    const auto stream = [&](const std::string& id, const ChatPrompt& prompt,
+                            const gfx900::OpenAiChatRequest& req_obj, std::size_t limit, httplib::Response& res) {
         auto state = std::make_shared<StreamState>();
         state->inference_lock = std::unique_lock<std::mutex>(inference_mutex);
         state->id = id;
         state->created = std::time(nullptr);
         state->prompt = prompt;
-        state->limit = params.limit;
+        state->req = req_obj;
+        state->limit = limit;
         state->model = make_model();
         state->generator = std::make_unique<GreedyGenerator>(*state->model, eog);
+        state->parser = std::make_unique<gfx900::Qwen4OutputParser>(
+            tok_think_start, tok_think_end, tok_tool_start, tok_tool_end, req_obj.reasoning_effort != "off",
+            "call_" + id + "_", req_obj.tool_schemas);
         auto* fast = state->model->fast_state();
         state->spec_k = spec_k;
         state->use_mtp = (spec_k > 0 && fast && fast->has_mtp());
         if (state->use_mtp) fast->set_mtp_enabled(true);
         state->guard = std::make_unique<gfx900::Monitor::RequestGuard>(
-            monitor, id, prompt.text_tokens, params.limit, true,
-            state->use_mtp ? spec_k : 0, get_cache_snap());
+            monitor, id, prompt.text_tokens, limit, true, state->use_mtp ? spec_k : 0, get_cache_snap());
         if (fast) {
             fast->set_prefill_progress([&](std::size_t n) { monitor.on_prefill_progress(n, get_cache_snap()); });
         }
 
-        const auto finish = [get_cache_snap](StreamState& state, httplib::DataSink& sink, const char* reason) {
-            // A character split across tokens ends here; replace sanitizes the tail.
+        const auto format_event_sse = [](StreamState& s, const gfx900::OutputEvent& ev) {
+            std::string out;
+            auto push_chunk = [&](json delta) {
+                if (!s.sent_role) {
+                    delta["role"] = "assistant";
+                    s.sent_role = true;
+                }
+                const json chunk = {
+                    {"id", s.id}, {"object", "chat.completion.chunk"}, {"created", s.created},
+                    {"model", model_id},
+                    {"choices", json::array({json{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", json()}}})}};
+                out += "data: " + dump_json(chunk) + "\n\n";
+            };
+            if (!ev.reasoning_delta.empty()) {
+                push_chunk(json{{"reasoning_content", ev.reasoning_delta}});
+            }
+            if (!ev.content_delta.empty()) {
+                push_chunk(json{{"content", ev.content_delta}});
+            }
+            for (const auto& tc : ev.tool_calls) {
+                const std::size_t idx = s.emitted_tool_calls++;
+                push_chunk(json{{"tool_calls", json::array({json{
+                    {"index", idx},
+                    {"id", tc.id},
+                    {"type", "function"},
+                    {"function", {{"name", tc.name}, {"arguments", tc.arguments_json}}}}})}});
+            }
+            return out;
+        };
+
+        const auto finish = [get_cache_snap, &format_event_sse](StreamState& state, httplib::DataSink& sink,
+                                                                 const char* reason) {
+            std::string payload = format_event_sse(state, state.parser->finish());
+            const char* final_reason = state.parser->has_tool_calls() ? "tool_calls" : reason;
             json delta = json::object();
-            if (!state.pending.empty()) delta["content"] = state.pending;
-            if (state.completion_tokens == 0) delta["role"] = "assistant";
+            if (!state.sent_role) {
+                delta["role"] = "assistant";
+                state.sent_role = true;
+            }
             const json chunk = {
                 {"id", state.id}, {"object", "chat.completion.chunk"}, {"created", state.created},
                 {"model", model_id},
-                {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", reason}}})}};
-            const std::string event = "data: " + dump_json(chunk) + "\n\n" "data: [DONE]\n\n";
-            if (!sink.write(event.data(), event.size())) return false;
+                {"choices", json::array({json{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", final_reason}}})}};
+            payload += "data: " + dump_json(chunk) + "\n\n";
+            if (state.req.include_usage) {
+                const json usage_chunk = {
+                    {"id", state.id}, {"object", "chat.completion.chunk"}, {"created", state.created},
+                    {"model", model_id},
+                    {"choices", json::array()},
+                    {"usage", {{"prompt_tokens", state.prompt.text_tokens},
+                               {"completion_tokens", state.completion_tokens},
+                               {"total_tokens", state.prompt.text_tokens + state.completion_tokens}}}};
+                payload += "data: " + dump_json(usage_chunk) + "\n\n";
+            }
+            payload += "data: [DONE]\n\n";
+            if (!sink.write(payload.data(), payload.size())) return false;
             std::cerr << std::fixed << std::setprecision(1)
                       << "image_ms=0.0 text_tokens=" << state.prompt.text_tokens
                       << " prefill_ms=" << state.generator->prefill_ms()
@@ -596,7 +694,7 @@ bool serve(const Options& options) {
             if (state.guard) {
                 auto* f = state.model ? state.model->fast_state() : nullptr;
                 const auto sp = (state.use_mtp && f) ? to_spec_snapshot(f->spec_stats()) : gfx900::SpecSnapshot{};
-                state.guard->complete(reason, state.completion_tokens, sp, get_cache_snap());
+                state.guard->complete(final_reason, state.completion_tokens, sp, get_cache_snap());
             }
             sink.done();
             state.generator.reset();
@@ -605,75 +703,109 @@ bool serve(const Options& options) {
             return true;
         };
 
-        // One SSE event per provider call. httplib checks the peer between calls, so
-        // a disconnect stops generation instead of draining the remaining tokens.
+        // One SSE event per provider call (looping past control/tool-buffering tokens
+        // so clients don't get flooded with empty delta chunks).
+        set_cors(res);
         res.set_header("Cache-Control", "no-cache");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [state, finish, &tokenizer, get_cache_snap](std::size_t, httplib::DataSink& sink) {
-                // The provider runs outside the handler's try/catch; an exception
-                // here would escape into the worker thread, so abort the stream.
+            [state, finish, format_event_sse, &matches_stop, &tokenizer, get_cache_snap, spec_min_p,
+             tok_think_end](std::size_t, httplib::DataSink& sink) {
                 try {
-                    if (state->completion_tokens == state->limit || state->done_eog) {
-                        return finish(*state, sink, state->done_eog ? "stop" : "length");
-                    }
-                    const bool first = state->completion_tokens == 0;
-                    std::uint32_t candidate = 0;
-                    if (state->use_mtp) {
-                        if (first) {
-                            candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
-                            state->next_tok = candidate;
-                            state->guard->on_prefill_done(state->generator->prefill_ms(),
-                                                          !state->generator->is_eog(candidate), get_cache_snap());
-                        } else {
-                            if (state->q_pos >= state->queued.size()) {
-                                auto* fast = state->model->fast_state();
-                                const auto t0 = std::chrono::steady_clock::now();
-                                state->queued = fast->step_spec(state->next_tok, state->spec_k);
-                                const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
-                                state->decode_ms += step_ms;
-                                ++state->decode_steps;
-                                state->q_pos = 0;
-                                state->next_tok = state->queued.back();
-                                std::size_t step_emitted = 0;
-                                for (const auto tok : state->queued) {
-                                    if (state->generator->is_eog(tok)) break;
-                                    if (state->completion_tokens + step_emitted >= state->limit) break;
-                                    ++step_emitted;
+                    std::size_t max_stop_len = 0;
+                    for (const auto& s : state->req.stop) max_stop_len = std::max(max_stop_len, s.size());
+
+                    while (true) {
+                        if (state->completion_tokens == state->limit || state->done_eog || state->stopped_seq) {
+                            return finish(*state, sink, (state->done_eog || state->stopped_seq) ? "stop" : "length");
+                        }
+                        const bool first = state->completion_tokens == 0;
+                        std::uint32_t candidate = 0;
+                        if (state->use_mtp) {
+                            if (first) {
+                                candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                                state->next_tok = candidate;
+                                state->guard->on_prefill_done(state->generator->prefill_ms(),
+                                                              !state->generator->is_eog(candidate), get_cache_snap());
+                            } else {
+                                if (state->q_pos >= state->queued.size()) {
+                                    std::string budget_sse;
+                                    if (state->req.reasoning_budget_tokens > 0 && state->parser->in_think() &&
+                                        state->parser->reasoning_tokens() >= state->req.reasoning_budget_tokens) {
+                                        budget_sse = format_event_sse(*state, state->parser->force_end_think());
+                                        state->next_tok = tok_think_end;
+                                    }
+                                    auto* fast = state->model->fast_state();
+                                    const auto t0 = std::chrono::steady_clock::now();
+                                    state->queued = fast->step_spec(state->next_tok, state->spec_k, spec_min_p);
+                                    const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                                    state->decode_ms += step_ms;
+                                    ++state->decode_steps;
+                                    state->q_pos = 0;
+                                    state->next_tok = state->queued.back();
+                                    std::size_t step_emitted = 0;
+                                    for (const auto tok : state->queued) {
+                                        if (state->generator->is_eog(tok)) break;
+                                        if (state->completion_tokens + step_emitted >= state->limit) break;
+                                        ++step_emitted;
+                                    }
+                                    state->guard->on_decode_step(step_emitted, step_ms,
+                                                                 to_spec_snapshot(fast->spec_stats()), get_cache_snap());
+                                    if (!budget_sse.empty() && !sink.write(budget_sse.data(), budget_sse.size())) {
+                                        return false;
+                                    }
                                 }
-                                state->guard->on_decode_step(step_emitted, step_ms,
-                                                             to_spec_snapshot(fast->spec_stats()), get_cache_snap());
+                                candidate = state->queued[state->q_pos++];
                             }
-                            candidate = state->queued[state->q_pos++];
-                        }
-                    } else {
-                        if (first) {
-                            candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
-                            state->guard->on_prefill_done(state->generator->prefill_ms(),
-                                                          !state->generator->is_eog(candidate), get_cache_snap());
                         } else {
-                            const auto t0 = std::chrono::steady_clock::now();
-                            candidate = state->generator->next();
-                            const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
-                            state->guard->on_decode_step(state->generator->is_eog(candidate) ? 0 : 1, step_ms, {},
-                                                         get_cache_snap());
+                            if (first) {
+                                candidate = state->generator->prefill(state->prompt, {}, 0, 0, sink.is_writable);
+                                state->guard->on_prefill_done(state->generator->prefill_ms(),
+                                                              !state->generator->is_eog(candidate), get_cache_snap());
+                            } else {
+                                std::string budget_sse;
+                                const auto t0 = std::chrono::steady_clock::now();
+                                if (state->req.reasoning_budget_tokens > 0 && state->parser->in_think() &&
+                                    state->parser->reasoning_tokens() >= state->req.reasoning_budget_tokens) {
+                                    budget_sse = format_event_sse(*state, state->parser->force_end_think());
+                                    candidate = state->generator->step_forced(tok_think_end);
+                                } else {
+                                    candidate = state->generator->next();
+                                }
+                                const double step_ms = milliseconds(t0, std::chrono::steady_clock::now());
+                                state->guard->on_decode_step(state->generator->is_eog(candidate) ? 0 : 1, step_ms, {},
+                                                             get_cache_snap());
+                                if (!budget_sse.empty() && !sink.write(budget_sse.data(), budget_sse.size())) {
+                                    return false;
+                                }
+                            }
+                        }
+                        if (state->generator->is_eog(candidate)) {
+                            state->done_eog = true;
+                            return finish(*state, sink, "stop");
+                        }
+                        const std::array<std::uint32_t, 1> token{candidate};
+                        auto ev = state->parser->feed(candidate, tokenizer.decode(token));
+                        ++state->completion_tokens;
+                        if (max_stop_len > 0 && !ev.content_delta.empty()) {
+                            state->content_tail += ev.content_delta;
+                            if (const auto len = matches_stop(state->content_tail, state->req.stop)) {
+                                if (ev.content_delta.size() >= len) {
+                                    ev.content_delta.resize(ev.content_delta.size() - len);
+                                } else {
+                                    ev.content_delta.clear();
+                                }
+                                state->stopped_seq = true;
+                            }
+                            if (state->content_tail.size() > max_stop_len) {
+                                state->content_tail.erase(0, state->content_tail.size() - max_stop_len);
+                            }
+                        }
+                        const std::string event = format_event_sse(*state, ev);
+                        if (!event.empty()) {
+                            return sink.write(event.data(), event.size());
                         }
                     }
-                    if (state->generator->is_eog(candidate)) {
-                        state->done_eog = true;
-                        return finish(*state, sink, "stop");
-                    }
-                    const std::array<std::uint32_t, 1> token{candidate};
-                    const std::string content = drain_utf8(state->pending, tokenizer.decode(token));
-                    ++state->completion_tokens;
-                    json delta = {{"content", content}};
-                    if (first) delta["role"] = "assistant";
-                    const json chunk = {
-                        {"id", state->id}, {"object", "chat.completion.chunk"}, {"created", state->created},
-                        {"model", model_id},
-                        {"choices", json::array({json{{"index", 0}, {"delta", delta}, {"finish_reason", json()}}})}};
-                    const std::string event = "data: " + dump_json(chunk) + "\n\n";
-                    return sink.write(event.data(), event.size());
                 } catch (const std::exception& error) {
                     std::cerr << "gfx900-server: stream aborted: " << error.what() << '\n';
                     if (state->guard && sink.is_writable()) {
@@ -697,20 +829,31 @@ bool serve(const Options& options) {
             return;
         }
         try {
-            const auto params = validate(request);
-            const ChatPrompt prompt = gfx900::chat_prompt(tokenizer, params.prompt, false);
-            const std::uint64_t cells = static_cast<std::uint64_t>(prompt.text_tokens) + params.limit;
-            if (cells > context) {
-                throw InvalidRequest("prompt plus max_tokens exceeds the " + std::to_string(context) +
-                                    " token context");
+            const auto parsed =
+                gfx900::parse_openai_chat_request(request, model_id, default_tokens, max_tokens);
+            const ChatPrompt prompt = gfx900::encode_qwen4_chat(tokenizer, parsed);
+            if (prompt.text_tokens >= context) {
+                throw InvalidRequest("prompt exceeds the " + std::to_string(context) + " token context");
+            }
+            std::size_t limit = parsed.max_tokens;
+            if (prompt.text_tokens + limit > context) {
+                if (!parsed.max_tokens_explicit) {
+                    limit = static_cast<std::size_t>(context - prompt.text_tokens);
+                } else {
+                    throw InvalidRequest("prompt plus max_tokens exceeds the " + std::to_string(context) +
+                                         " token context");
+                }
             }
             const auto id = "chatcmpl-" + std::to_string(ids.fetch_add(1));
-            if (params.stream) {
-                stream(id, prompt, params, res);
+            if (parsed.stream) {
+                stream(id, prompt, parsed, limit, res);
             } else {
-                complete(id, prompt, params, req, res);
+                complete(id, prompt, parsed, limit, req, res);
             }
         } catch (const InvalidRequest& error) {
+            monitor.record_rejected_request(400, error.what());
+            send_error(res, 400, "invalid_request_error", error.what());
+        } catch (const std::invalid_argument& error) {
             monitor.record_rejected_request(400, error.what());
             send_error(res, 400, "invalid_request_error", error.what());
         } catch (const std::exception& error) {

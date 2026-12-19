@@ -134,6 +134,8 @@ hipError_t launch_hybrid_wait(HybridMailbox* d_mbox, int layer, hipStream_t s);
 
 // ---- head ----
 hipError_t launch_argmax(const float* logits, std::size_t n, std::uint32_t* out, hipStream_t s);
+hipError_t launch_argmax_prob(const float* logits, std::size_t n, std::uint32_t* out_idx, float* out_prob,
+                              hipStream_t s);
 hipError_t launch_argmax_batch(const float* logits, std::size_t stride, std::size_t n, int tokens, std::uint32_t* out,
                                hipStream_t s);
 

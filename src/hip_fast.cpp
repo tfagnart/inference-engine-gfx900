@@ -186,12 +186,12 @@ struct HipFastContext::Impl {
         AliasedBuf qg, qkv, hidden, aq, kvi, qvec, ctx, exp_hid, exp_gate_tmp, exp_out, plekey, pleval;
         DevBuf iq_tiles, iq_pair_tok, iq_pair_wts, iq_tok_pairs, iq_tok_wts, iq_tok_cnt, iq_num_tiles, iq_gmeta,
             iq_batch_ptrs, meta, mtp_meta, all_chosen;
-        DevBuf spec_logits, spec_toks, mtp_eh_in, mtp_h_chunk;
+        DevBuf spec_logits, spec_toks, spec_prob, mtp_eh_in, mtp_h_chunk;
         DevBuf dn_state_snap, dn_hist_snap, ple_hist_snap, qsa_tail_snap, mtp_tail_snap;
         HostBuf h_emb, h_ngram, h_chosen, h_wts, h_scores, h_map, h_n_sels, h_spill;
         HostBuf h_tiles, h_pair_tok, h_pair_wts, h_tok_pairs, h_tok_wts, h_tok_cnt, h_gmeta, h_batch_ptrs, h_meta,
             h_mtp_meta, h_logits, h_all_chosen;
-        HostBuf h_spec_toks;
+        HostBuf h_spec_toks, h_spec_prob;
     };
 
     explicit Impl(const GgufFile& w);
@@ -620,6 +620,7 @@ HipFastContext::Impl::Impl(const GgufFile& w) {
     if (mtp.present && max_spec > 0) {
         s.spec_logits = f(static_cast<std::size_t>(max_spec + 1) * kVocab);
         s.spec_toks = DevBuf(static_cast<std::size_t>(max_spec + 1) * sizeof(std::uint32_t));
+        s.spec_prob = DevBuf(sizeof(float));
         s.mtp_eh_in = f(4ull * 128 * 4096);
         s.mtp_h_chunk = f(128ull * kTotal);
         s.dn_state_snap = DevBuf(static_cast<std::size_t>(max_spec) * 30 * 32 * 128 * 128 * 2);
@@ -628,6 +629,7 @@ HipFastContext::Impl::Impl(const GgufFile& w) {
         s.qsa_tail_snap = DevBuf(static_cast<std::size_t>(max_spec) * 10 * 3 * 128 * 2);
         s.mtp_tail_snap = DevBuf(3 * 128 * 2);
         s.h_spec_toks = HostBuf(static_cast<std::size_t>(max_spec + 1) * sizeof(std::uint32_t));
+        s.h_spec_prob = HostBuf(sizeof(float));
     }
     s.h_emb = HostBuf(T * kW * 4);
     s.h_ngram = HostBuf(T * kW * 4);
@@ -1666,8 +1668,10 @@ struct HipFastState::Impl {
         K(launch_hc_mix(S.nrm.get<float>(), S.gate.get<float>(), S.in.get<float>(), 1, st));
         const std::size_t dv = static_cast<std::size_t>(c.mtp_draft_vocab);
         K(launch_gemv(c.head_out.view, S.in.get<float>(), kW, S.head_logits.get<float>(), dv, 1, kW, dv, st));
-        K(launch_argmax(S.head_logits.get<float>(), dv, S.spec_toks.get<std::uint32_t>(), st));
+        K(launch_argmax_prob(S.head_logits.get<float>(), dv, S.spec_toks.get<std::uint32_t>(),
+                             S.spec_prob.get<float>(), st));
         K(hipMemcpyAsync(S.h_spec_toks.get(), S.spec_toks.get(), sizeof(std::uint32_t), hipMemcpyDeviceToHost, st));
+        K(hipMemcpyAsync(S.h_spec_prob.get(), S.spec_prob.get(), sizeof(float), hipMemcpyDeviceToHost, st));
         K(hipMemcpyAsync(S.h_chosen.get(), S.chosen.get(), 8 * sizeof(std::int32_t), hipMemcpyDeviceToHost, st));
         if (save_tail_snap) {
             K(hipMemcpyAsync(S.mtp_tail_snap.get(), mtp_qsa.tail.get(), 3 * 128 * 2, hipMemcpyDeviceToDevice, st));
@@ -1859,8 +1863,10 @@ struct HipFastState::Impl {
             K(launch_hc_mix(S.nrm.get<float>(), S.gate.get<float>(), S.in.get<float>(), 1, st));
             const std::size_t dv = static_cast<std::size_t>(c.mtp_draft_vocab);
             K(launch_gemv(c.head_out.view, S.in.get<float>(), kW, S.head_logits.get<float>(), dv, 1, kW, dv, st));
-            K(launch_argmax(S.head_logits.get<float>(), dv, S.spec_toks.get<std::uint32_t>(), st));
+            K(launch_argmax_prob(S.head_logits.get<float>(), dv, S.spec_toks.get<std::uint32_t>(),
+                                 S.spec_prob.get<float>(), st));
             K(hipMemcpyAsync(out_tok_h, S.spec_toks.get(), sizeof(std::uint32_t), hipMemcpyDeviceToHost, st));
+            K(hipMemcpyAsync(S.h_spec_prob.get(), S.spec_prob.get(), sizeof(float), hipMemcpyDeviceToHost, st));
             K(hipMemcpyAsync(S.h_chosen.get(), S.chosen.get(), 8 * sizeof(std::int32_t), hipMemcpyDeviceToHost, st));
             sync();
             c.mtp_cache_touch_and_promote(S.h_chosen.get<std::int32_t>(), 1, false, st);
@@ -2395,7 +2401,7 @@ void HipFastState::step_image(std::span<const float> projected, std::size_t nx, 
     if (!logits.empty()) m.head(1, logits);
 }
 
-std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, int spec_k) {
+std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, int spec_k, float min_p) {
     auto& m = *impl_;
     spec_k = std::min(spec_k, m.c.max_spec);
     if (spec_k <= 0 || !m.c.mtp.present || m.multimodal || m.hook || m.count == 0 ||
@@ -2420,8 +2426,10 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
     const auto prev_base = m.previous;
     const auto prev_cnt_base = m.previous_count;
 
-    // 1. Draft spec_k tokens using blk.40.
+    // 1. Draft up to spec_k tokens using blk.40, stopping early on low confidence.
     std::array<std::uint32_t, 4> draft{};
+    int actual_k = 0;
+    int draft_iters = 0;
     for (int d = 0; d < spec_k; ++d) {
         const std::uint32_t tok_in = (d == 0) ? first_token : draft[d - 1];
         m.emb.read(tok_in, std::span<float, 2048>(S.h_emb.get<float>(), kW));
@@ -2453,19 +2461,31 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
                                  st));
             }
         }
+        ++draft_iters;
+        const float prob = *S.h_spec_prob.get<float>();
+        if (d == 0) {
+            actual_k = 1;
+            if (min_p > 0.0f && prob < min_p) break;
+        } else if (min_p > 0.0f && prob < min_p) {
+            if (prob >= min_p * 0.6f) actual_k = d + 1;
+            else actual_k = d;
+            break;
+        } else {
+            actual_k = d + 1;
+        }
     }
 
-    // 2. Verify n = spec_k + 1 tokens in one zero-sync GPU trunk pass.
-    const int n = spec_k + 1;
+    // 2. Verify n = actual_k + 1 tokens in one zero-sync GPU trunk pass.
+    const int n = actual_k + 1;
     std::array<std::uint32_t, 5> vtoks{};
     vtoks[0] = first_token;
-    for (int d = 0; d < spec_k; ++d) vtoks[d + 1] = draft[d];
+    for (int d = 0; d < actual_k; ++d) vtoks[d + 1] = draft[d];
     std::array<std::uint32_t, 5> targets{};
     m.process_verify(std::span<const std::uint32_t>(vtoks.data(), n), targets.data());
 
     // 3. Accept / reject + exact state rollback.
     int acc = 0;
-    while (acc < spec_k && targets[acc] == draft[acc]) ++acc;
+    while (acc < actual_k && targets[acc] == draft[acc]) ++acc;
     std::vector<std::uint32_t> out;
     out.reserve(static_cast<std::size_t>(acc + 1));
     for (int j = 0; j < acc; ++j) out.push_back(draft[j]);
@@ -2482,7 +2502,7 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
     }
     m.pool_first.resize((m.count + kPoolSize - 1) / kPoolSize);
 
-    if (acc < spec_k) {
+    if (acc < actual_k) {
         m.ple_oldest = (ple_oldest_base + acc + 1) % 9;
         K(hipMemcpyAsync(m.ple_hist.get(), S.ple_hist_snap.get<float>() + static_cast<std::size_t>(acc) * 9 * kTotal,
                          9ull * kTotal * 4, hipMemcpyDeviceToDevice, st));
@@ -2508,7 +2528,7 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
     m.c.cache.post_decode_update_batch(m.c.arena, S.h_all_chosen.get<std::int32_t>(), n, acc + 1, st);
 
     // 4. Refresh blk.40 KV cache for accepted pairs.
-    if (spec_k > 1) {
+    if (draft_iters > 1) {
         K(hipMemcpyAsync(m.mtp_qsa.tail.get(), S.mtp_tail_snap.get(), 3 * 128 * 2, hipMemcpyDeviceToDevice, st));
     }
     m.mtp_count = base;
@@ -2539,7 +2559,7 @@ std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t first_token, in
     }
 
     ++m.spec_stats_.cycles;
-    m.spec_stats_.drafted += static_cast<std::uint64_t>(spec_k);
+    m.spec_stats_.drafted += static_cast<std::uint64_t>(actual_k);
     m.spec_stats_.accepted += static_cast<std::uint64_t>(acc);
     m.spec_stats_.emitted += static_cast<std::uint64_t>(acc + 1);
     m.c.publish_telemetry();
@@ -2573,7 +2593,7 @@ void HipFastState::set_prefill_progress(PrefillProgress) {}
 bool HipFastState::has_mtp() const noexcept { return false; }
 void HipFastState::set_mtp_enabled(bool) noexcept {}
 HipFastState::SpecStats HipFastState::spec_stats() const noexcept { return {}; }
-std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t, int) {
+std::vector<std::uint32_t> HipFastState::step_spec(std::uint32_t, int, float) {
     throw std::runtime_error("this build has no HIP runtime");
 }
 void HipFastState::step(std::uint32_t, std::span<float>) { throw std::runtime_error("this build has no HIP runtime"); }

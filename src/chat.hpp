@@ -46,6 +46,9 @@ public:
     // One decode step feeding the previous candidate; returns the next candidate.
     std::uint32_t next();
 
+    // One decode step feeding an explicit token (e.g. forced </think> on budget); returns the next candidate.
+    std::uint32_t step_forced(std::uint32_t token);
+
     bool is_eog(std::uint32_t token) const;
 
     std::size_t decode_steps() const noexcept {

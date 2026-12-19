@@ -94,6 +94,15 @@ std::uint32_t GreedyGenerator::next() {
     return previous_;
 }
 
+std::uint32_t GreedyGenerator::step_forced(std::uint32_t token) {
+    const auto started = std::chrono::steady_clock::now();
+    model_.step(token, logits_);
+    ++decode_steps_;
+    previous_ = greedy(logits_);
+    decode_ms_ += milliseconds(started, std::chrono::steady_clock::now());
+    return previous_;
+}
+
 bool GreedyGenerator::is_eog(std::uint32_t token) const {
     return std::ranges::find(eog_, token) != eog_.end();
 }

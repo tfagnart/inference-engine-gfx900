@@ -136,7 +136,7 @@ if(GFX900_LLAMA_CPP)
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/monitor/index.html"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
         VERBATIM)
-    add_executable(gfx900-server src/server.cpp "${GFX900_MONITOR_UI_HPP}")
+    add_executable(gfx900-server src/server.cpp src/openai_chat.cpp "${GFX900_MONITOR_UI_HPP}")
     target_include_directories(gfx900-server PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "${GFX900_LLAMA_CPP}/vendor/cpp-httplib"
@@ -239,5 +239,10 @@ if(BUILD_TESTING)
 
         add_executable(gfx900-check-head tests/reference_head.cpp)
         target_link_libraries(gfx900-check-head PRIVATE gfx900-text)
+
+        add_executable(openai-chat-test tests/openai_chat.cpp src/openai_chat.cpp)
+        target_include_directories(openai-chat-test PRIVATE "${GFX900_LLAMA_CPP}/vendor")
+        target_link_libraries(openai-chat-test PRIVATE gfx900-chat)
+        add_test(NAME openai-chat COMMAND openai-chat-test)
     endif()
 endif()

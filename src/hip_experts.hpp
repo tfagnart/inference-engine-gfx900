@@ -36,6 +36,23 @@ public:
     void matvec(const GgufTensor& tensor, std::span<const float> input, std::span<float> output,
                 std::size_t expert);
 
+    // Projects count (1..8) expert slices that share one input in a single grouped launch.
+    // input has width shape[0] floats and is quantized once; outputs is count*shape[1]
+    // floats laid out [expert][row]. experts holds count distinct-in-range ids (< shape[2]).
+    // One H2D, one launch and one D2H per call. Throws on invalid dimensions, non-finite
+    // input, an unregistered tensor or any HIP failure; it never falls back to the CPU.
+    void matvec_shared(const GgufTensor& tensor, std::span<const float> input, std::span<float> outputs,
+                       std::span<const std::size_t> experts);
+
+    // Projects count (1..8) expert slices, each with its own input, in a single grouped
+    // launch. inputs is count*shape[0] floats (one width per expert, quantized in expert
+    // order); outputs is count*shape[1] floats laid out [expert][row]. experts holds count
+    // ids (< shape[2]). One H2D, one launch and one D2H per call. Throws on invalid
+    // dimensions, non-finite input, an unregistered tensor or any HIP failure; it never
+    // falls back to the CPU.
+    void matvec_batch(const GgufTensor& tensor, std::span<const float> inputs, std::span<float> outputs,
+                      std::span<const std::size_t> experts);
+
     // Uploads the Q6_K output projection (vocab rows of model_width) once per
     // descriptor and reserves the head scratch. Deduplicated by tensor pointer
     // like register_weights; requires the output.weight type, shape and size.

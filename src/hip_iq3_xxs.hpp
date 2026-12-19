@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include <hip/hip_runtime_api.h>
 
@@ -21,5 +22,18 @@ namespace gfx900 {
 hipError_t launch_iq3_xxs_matvec(const void* weights, const void* activation,
                                  float* output, std::size_t width, std::size_t rows,
                                  hipStream_t stream = nullptr);
+
+// Groups count (1..8) expert slices of one tensor into a single launch. Each slice
+// uses the same arithmetic as launch_iq3_xxs_matvec, so its rows are bit-identical.
+// weights points at expert 0; expert_ids[k] (< shape[2], validated by the caller) selects
+// slice k with no extra H2D (ids travel as kernel parameters by value). Output is
+// contiguous [slice][row], count*rows floats. activation is either one Q8_K matrix shared
+// by every slice (per_expert_activation = false) or count back-to-back Q8_K matrices, one
+// per slice (true). Bad arguments return hipErrorInvalidValue.
+hipError_t launch_iq3_xxs_matvec_batch(const void* weights, const std::uint32_t* expert_ids,
+                                       std::size_t count, const void* activation,
+                                       bool per_expert_activation, float* output,
+                                       std::size_t width, std::size_t rows,
+                                       hipStream_t stream = nullptr);
 
 } // namespace gfx900

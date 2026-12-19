@@ -86,7 +86,7 @@ public:
     bool has_mtp() const noexcept;
     void set_mtp_enabled(bool enabled) noexcept;
     SpecStats spec_stats() const noexcept;
-    std::vector<std::uint32_t> step_spec(std::uint32_t token, int spec_k);
+    std::vector<std::uint32_t> step_spec(std::uint32_t token, int spec_k, float min_p = 0.0f);
 
 private:
     struct Impl;

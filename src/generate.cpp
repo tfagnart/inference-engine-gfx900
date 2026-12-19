@@ -65,6 +65,7 @@ constexpr std::string_view usage =
     "                    -DGFX900_ROCM_SDK; CPU-only builds reject the flag)\n"
     "  --exact           with --hip, use the legacy bit-exact IQ3_XXS/Q6_K path\n"
     "  --spec N          MTP speculative draft length 0..4 (default: 3 with --hip)\n"
+    "  --spec-min-p F    MTP confidence gate 0.0..1.0 (default: 0.50 when spec>=2)\n"
     "  -- PROMPT         one prompt; a lone prompt not starting with '-' may skip '--'\n";
 
 struct UsageError : std::runtime_error {
@@ -77,6 +78,7 @@ struct Options {
     std::optional<std::filesystem::path> projector_path;
     std::size_t tokens = default_tokens;
     int spec = -1;
+    float spec_min_p = -1.0f;
     bool hip = false;
     bool exact = false;
     std::string prompt;
@@ -127,6 +129,14 @@ Options parse(int argc, char** argv) {
                     throw UsageError("--spec must be an integer in 0..4");
                 }
                 options.spec = s;
+            } else if (arg == "--spec-min-p") {
+                const auto text = value();
+                float p = -1.0f;
+                const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), p);
+                if (error != std::errc() || last != text.data() + text.size() || p < 0.0f || p > 1.0f) {
+                    throw UsageError("--spec-min-p must be a float in 0.0..1.0");
+                }
+                options.spec_min_p = p;
             } else {
                 throw UsageError("unknown option " + std::string(arg));
             }
@@ -231,6 +241,7 @@ void generate(const Options& options) {
 
     GreedyGenerator generator(model, eog);
     const int spec_k = (options.spec >= 0) ? options.spec : (use_fast && !options.image_path ? 3 : 0);
+    const float spec_min_p = (options.spec_min_p >= 0.0f) ? options.spec_min_p : (spec_k >= 2 ? 0.50f : 0.0f);
     auto* fast = model.fast_state();
     const bool use_mtp = (spec_k > 0 && fast && fast->has_mtp() && !options.image_path);
     if (use_mtp) fast->set_mtp_enabled(true);
@@ -244,7 +255,7 @@ void generate(const Options& options) {
             generated.push_back(next);
             if (generated.size() == options.tokens) break;
             const auto t0 = std::chrono::steady_clock::now();
-            const auto batch = fast->step_spec(next, spec_k);
+            const auto batch = fast->step_spec(next, spec_k, spec_min_p);
             decode_ms += milliseconds(t0, std::chrono::steady_clock::now());
             ++decode_steps;
             bool stop = false;

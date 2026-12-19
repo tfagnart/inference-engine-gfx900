@@ -3,10 +3,10 @@
 #include "cpu_matvec.hpp"
 #include "model_math.hpp"
 #include "model_tensor.hpp"
-
-#ifdef GFX900_HIP
+// The grouped projections call HipExperts methods, so the class must be complete here. The
+// header is HIP-free; without GFX900_HIP its methods are throwing stubs and experts_ stays
+// null, so this path is dead code that still has to compile and link.
 #include "hip_experts.hpp"
-#endif
 
 #include <algorithm>
 #include <exception>
@@ -172,15 +172,29 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
         const bool up_hip = runs_on_hip(expert_up_, experts_);
         const bool down_hip = runs_on_hip(expert_down_, experts_);
 
-        std::array<std::array<float, expert_width>, routed> gated{};
-        if (gate_hip || up_hip) {
+        std::array<float, routed * expert_width> gated{};
+        if (gate_hip && up_hip) {
+            // Both IQ3_XXS: one grouped launch each for gate and up over the 8 routed experts,
+            // sharing the single input; the silu+multiply arithmetic is unchanged.
+            std::array<float, routed * expert_width> gate_buf{}, up_buf{};
+            experts_->matvec_shared(expert_gate_, input, gate_buf, routing.chosen);
+            experts_->matvec_shared(expert_up_, input, up_buf, routing.chosen);
+            for (std::size_t k = 0; k < routed; ++k) {
+                cpu_silu(std::span<float>(gate_buf).subspan(k * expert_width, expert_width));
+                for (std::size_t i = 0; i < expert_width; ++i) {
+                    gated[k * expert_width + i] = gate_buf[k * expert_width + i] * up_buf[k * expert_width + i];
+                }
+            }
+        } else if (gate_hip || up_hip) {
+            // Only one of gate/up is on the GPU: keep the correct sequential projection path.
             std::array<float, expert_width> lifted;
             for (std::size_t k = 0; k < routed; ++k) {
-                project(expert_gate_, routing.chosen[k], input, gated[k], experts_);
+                const auto gated_k = std::span<float>(gated).subspan(k * expert_width, expert_width);
+                project(expert_gate_, routing.chosen[k], input, gated_k, experts_);
                 project(expert_up_, routing.chosen[k], input, lifted, experts_);
-                cpu_silu(gated[k]);
+                cpu_silu(gated_k);
                 for (std::size_t i = 0; i < expert_width; ++i) {
-                    gated[k][i] *= lifted[i];
+                    gated_k[i] *= lifted[i];
                 }
             }
         } else {
@@ -189,11 +203,12 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
             for (std::size_t k = 0; k < routed; ++k) {
                 try {
                     std::array<float, expert_width> lifted;
-                    project(expert_gate_, routing.chosen[k], input, gated[k], nullptr);
+                    const auto gated_k = std::span<float>(gated).subspan(k * expert_width, expert_width);
+                    project(expert_gate_, routing.chosen[k], input, gated_k, nullptr);
                     project(expert_up_, routing.chosen[k], input, lifted, nullptr);
-                    cpu_silu(gated[k]);
+                    cpu_silu(gated_k);
                     for (std::size_t i = 0; i < expert_width; ++i) {
-                        gated[k][i] *= lifted[i];
+                        gated_k[i] *= lifted[i];
                     }
                 } catch (...) {
                     failures[k] = std::current_exception();
@@ -206,18 +221,23 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
         }
 
         if (down_hip) {
-            std::array<float, model_width> result;
+            // One grouped launch over the 8 gated inputs, then accumulate in rank order.
+            std::array<float, routed * model_width> down_buf{};
+            experts_->matvec_batch(expert_down_, gated, down_buf, routing.chosen);
             for (std::size_t k = 0; k < routed; ++k) {
-                project(expert_down_, routing.chosen[k], gated[k], result, experts_);
-                add_scaled(mixed, result, routing.weights[k]);
+                add_scaled(mixed, std::span<const float, model_width>(
+                                      down_buf.data() + k * model_width, model_width),
+                           routing.weights[k]);
             }
         } else {
-            std::array<std::array<float, model_width>, routed> expert_out;
+            std::array<float, routed * model_width> expert_out;
             std::array<std::exception_ptr, routed> failures{};
             #pragma omp parallel for num_threads(threads) schedule(static)
             for (std::size_t k = 0; k < routed; ++k) {
                 try {
-                    project(expert_down_, routing.chosen[k], gated[k], expert_out[k], nullptr);
+                    project(expert_down_, routing.chosen[k],
+                            std::span<const float>(gated).subspan(k * expert_width, expert_width),
+                            std::span<float>(expert_out).subspan(k * model_width, model_width), nullptr);
                 } catch (...) {
                     failures[k] = std::current_exception();
                 }
@@ -225,7 +245,9 @@ ExpertIds Moe::step(std::span<const float, model_width> input, std::span<float, 
             // Keep the original accumulation order and propagate errors on the caller thread.
             for (std::size_t k = 0; k < routed; ++k) {
                 if (failures[k]) std::rethrow_exception(failures[k]);
-                add_scaled(mixed, expert_out[k], routing.weights[k]);
+                add_scaled(mixed, std::span<const float, model_width>(
+                                      expert_out.data() + k * model_width, model_width),
+                           routing.weights[k]);
             }
         }
     } else

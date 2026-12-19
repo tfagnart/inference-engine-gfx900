@@ -9,7 +9,9 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <hip/hip_runtime_api.h>
 #include <limits>
 #include <map>
@@ -37,19 +39,47 @@ DeviceBuffer allocate(std::size_t bytes) {
     return {buffer, hipFree};
 }
 
+// Validates the routed expert list (1..8, each < max_expert) and packs the ids as uint32 so
+// the grouped kernel receives them by value with no extra host-to-device copy.
+std::array<std::uint32_t, 8> pack_ids(std::span<const std::size_t> experts, std::size_t max_expert,
+                                      const std::string& name) {
+    if (experts.empty() || experts.size() > 8) {
+        throw std::runtime_error("HIP grouped projection needs 1..8 experts: " + name);
+    }
+    std::array<std::uint32_t, 8> ids{};
+    for (std::size_t k = 0; k < experts.size(); ++k) {
+        if (experts[k] >= max_expert || experts[k] > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("expert id out of range: " + name);
+        }
+        ids[k] = static_cast<std::uint32_t>(experts[k]);
+    }
+    return ids;
+}
+
 } // namespace
 
 struct HipExperts::Impl {
-    void upload(const GgufTensor& tensor, std::size_t activation_bytes, std::size_t requested_output_bytes) {
-        if (quantized.size() < activation_bytes) {
-            auto buffer = allocate(activation_bytes);
-            quantized.resize(activation_bytes);
-            activation = std::move(buffer);
+    // Grows the host quantize buffer and the device activation scratch to at least bytes.
+    void ensure_activation(std::size_t bytes) {
+        if (quantized.size() < bytes) {
+            quantized.resize(bytes);
         }
-        if (output_bytes < requested_output_bytes) {
-            output = allocate(requested_output_bytes);
-            output_bytes = requested_output_bytes;
+        if (activation_bytes < bytes) {
+            activation = allocate(bytes);
+            activation_bytes = bytes;
         }
+    }
+    // Grows the device output scratch to at least bytes.
+    void ensure_output(std::size_t bytes) {
+        if (output_bytes < bytes) {
+            output = allocate(bytes);
+            output_bytes = bytes;
+        }
+    }
+
+    void upload(const GgufTensor& tensor, std::size_t needed_activation, std::size_t needed_output) {
+        ensure_activation(needed_activation);
+        ensure_output(needed_output);
         const auto bytes = tensor.bytes.size();
         DeviceBuffer buffer = allocate(bytes);
         check(hipMemcpy(buffer.get(), tensor.bytes.data(), bytes, hipMemcpyHostToDevice), "upload " + tensor.name);
@@ -60,6 +90,7 @@ struct HipExperts::Impl {
     std::map<const GgufTensor*, DeviceBuffer> weights;
     DeviceBuffer activation{nullptr, hipFree};
     DeviceBuffer output{nullptr, hipFree};
+    std::size_t activation_bytes = 0;
     std::size_t output_bytes = 0;
     std::vector<std::byte> quantized;
     std::size_t resident_bytes = 0;
@@ -143,6 +174,87 @@ void HipExperts::matvec(const GgufTensor& tensor, std::span<const float> input, 
           "read IQ3_XXS");
 }
 
+void HipExperts::matvec_shared(const GgufTensor& tensor, std::span<const float> input,
+                               std::span<float> outputs, std::span<const std::size_t> experts) {
+    const auto& shape = tensor.shape;
+    const std::size_t count = experts.size();
+    if (!supports(tensor) || count == 0 || count > 8 || input.size() != shape[0] ||
+        outputs.size() != count * shape[1]) {
+        throw std::runtime_error("invalid HIP shared matrix-vector dimensions: " + tensor.name);
+    }
+    const auto ids = pack_ids(experts, static_cast<std::size_t>(shape[2]), tensor.name);
+    if (!std::ranges::all_of(input, [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("non-finite HIP shared matrix-vector input: " + tensor.name);
+    }
+    const auto found = impl_->weights.find(&tensor);
+    if (found == impl_->weights.end()) {
+        throw std::runtime_error("unregistered expert tensor: " + tensor.name);
+    }
+
+    const std::size_t width = shape[0];
+    const std::size_t rows = shape[1];
+    const std::size_t activation_bytes = ggml_row_size(GGML_TYPE_Q8_K, static_cast<int>(width));
+    const auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+    if (!quantize) {
+        throw std::runtime_error("missing CPU Q8_K quantizer: " + tensor.name);
+    }
+
+    impl_->ensure_activation(activation_bytes);
+    impl_->ensure_output(count * rows * sizeof(float));
+    quantize(input.data(), impl_->quantized.data(), static_cast<int>(width));
+
+    check(hipMemcpy(impl_->activation.get(), impl_->quantized.data(), activation_bytes, hipMemcpyHostToDevice),
+          "upload Q8_K");
+    check(launch_iq3_xxs_matvec_batch(found->second.get(), ids.data(), count, impl_->activation.get(),
+                                      false, static_cast<float*>(impl_->output.get()), width, rows),
+          "launch IQ3_XXS shared");
+    check(hipMemcpy(outputs.data(), impl_->output.get(), count * rows * sizeof(float), hipMemcpyDeviceToHost),
+          "read IQ3_XXS shared");
+}
+
+void HipExperts::matvec_batch(const GgufTensor& tensor, std::span<const float> inputs,
+                              std::span<float> outputs, std::span<const std::size_t> experts) {
+    const auto& shape = tensor.shape;
+    const std::size_t count = experts.size();
+    if (!supports(tensor) || count == 0 || count > 8 || inputs.size() != count * shape[0] ||
+        outputs.size() != count * shape[1]) {
+        throw std::runtime_error("invalid HIP batch matrix-vector dimensions: " + tensor.name);
+    }
+    const auto ids = pack_ids(experts, static_cast<std::size_t>(shape[2]), tensor.name);
+    if (!std::ranges::all_of(inputs, [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("non-finite HIP batch matrix-vector input: " + tensor.name);
+    }
+    const auto found = impl_->weights.find(&tensor);
+    if (found == impl_->weights.end()) {
+        throw std::runtime_error("unregistered expert tensor: " + tensor.name);
+    }
+
+    const std::size_t width = shape[0];
+    const std::size_t rows = shape[1];
+    const std::size_t activation_bytes = ggml_row_size(GGML_TYPE_Q8_K, static_cast<int>(width));
+    const auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+    if (!quantize) {
+        throw std::runtime_error("missing CPU Q8_K quantizer: " + tensor.name);
+    }
+
+    impl_->ensure_activation(count * activation_bytes);
+    impl_->ensure_output(count * rows * sizeof(float));
+    // Quantize in expert order so slice e lands at activation + e * activation_bytes.
+    for (std::size_t k = 0; k < count; ++k) {
+        quantize(inputs.data() + k * width, impl_->quantized.data() + k * activation_bytes,
+                 static_cast<int>(width));
+    }
+
+    check(hipMemcpy(impl_->activation.get(), impl_->quantized.data(), count * activation_bytes,
+                    hipMemcpyHostToDevice),
+          "upload Q8_K batch");
+    check(launch_iq3_xxs_matvec_batch(found->second.get(), ids.data(), count, impl_->activation.get(),
+                                      true, static_cast<float*>(impl_->output.get()), width, rows),
+          "launch IQ3_XXS batch");
+    check(hipMemcpy(outputs.data(), impl_->output.get(), count * rows * sizeof(float), hipMemcpyDeviceToHost),
+          "read IQ3_XXS batch");
+}
+
 void HipExperts::register_head(const GgufTensor& tensor) {
     if (tensor.type != GGML_TYPE_Q6_K || tensor.shape.size() != 2 || tensor.shape[0] != model_width ||
         tensor.shape[1] != vocab) {
@@ -221,6 +333,16 @@ void HipExperts::register_weights(const GgufTensor&) {
 }
 
 void HipExperts::matvec(const GgufTensor&, std::span<const float>, std::span<float>, std::size_t) {
+    throw std::runtime_error("this build has no HIP runtime");
+}
+
+void HipExperts::matvec_shared(const GgufTensor&, std::span<const float>, std::span<float>,
+                               std::span<const std::size_t>) {
+    throw std::runtime_error("this build has no HIP runtime");
+}
+
+void HipExperts::matvec_batch(const GgufTensor&, std::span<const float>, std::span<float>,
+                              std::span<const std::size_t>) {
     throw std::runtime_error("this build has no HIP runtime");
 }
 
